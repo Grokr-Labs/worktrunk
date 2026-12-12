@@ -283,6 +283,14 @@ pub enum RemoteDivergenceStrategy {
     /// fastest: no force-push, no secondary branches, `main` ends up with one
     /// clean squash commit. Requires an open PR (wt opens a draft one if
     /// absent and `auto_open_pr_if_missing` is true).
+    ///
+    /// GitHub squashes the PR's REMOTE head, so wt proceeds only when that head's
+    /// tree equals local HEAD's tree (a local squash or rebase of the same
+    /// content). Otherwise it refuses, naming the unpushed local commits and the
+    /// `restack` recovery. It also refuses when that head is based on an older
+    /// target than local HEAD, because GitHub's squash would then differ from
+    /// the gated content. The merge is bound to the verified head sha, and the
+    /// squash commit is checked against the gated content afterwards.
     #[default]
     RemoteSquash,
 

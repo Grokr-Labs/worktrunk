@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`wt merge` remote-squash no longer merges a stale remote PR head** (BRW-3ECXCH). On `push_to_origin` with a diverged remote and `on_diverged_remote = "remote-squash"`, wt squash-merged the PR's remote head without checking it carried the content wt had gated locally; commits added locally after the branch was pushed and recreated were silently dropped (claude-mem PR #17, 2026-12-11: 11 of 18 files lost, reported as success). Now wt refuses before any GitHub merge call unless the remote head's tree equals local HEAD's tree and GitHub's squash of that head onto the current target would produce the tree wt gated (a local squash made after the target advanced fails the second check), naming the unpushed commits (short sha + subject) and the recovery (`on_diverged_remote = "restack"` or a fresh `<branch>-v2`). The merge `PUT` on every path (first push, in sync, fast-forward, rebased, remote-squash, restack) is bound to the verified head sha, so a push race gets HTTP 409 and "nothing was merged" instead of other content. After the merge wt fetches the target and verifies the squash commit's tree equals `merge-tree(squash^1, gated HEAD)`; on mismatch it fails naming the squash commit, the gated head and the differing files, never issues the branch DELETE (GitHub may still have deleted the head branch if auto-delete is on) and does not remove the local worktree. HTTP status checks read gh's `(HTTP <status>)` suffix only, so a PR number or branch name containing `409` or `422` is no longer mistaken for a status.
+
 ## 0.38.5 (Grokr-Labs fork) — 2026-04-28
 
 ### Fixed

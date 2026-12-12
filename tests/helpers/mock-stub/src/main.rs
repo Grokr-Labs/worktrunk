@@ -30,11 +30,16 @@
 //! - `file`: read and output contents of specified file (relative to config dir)
 //! - `output`: output literal string
 //! - `exit_code`: exit with specified code (default 0)
+//!
+//! Call log (opt-in): when `MOCK_CALL_LOG` names a file, every invocation
+//! appends its argv (without argv[0]) to it as one JSON array per line, before
+//! any response is produced. Tests use it to assert which calls were made, and
+//! with which arguments.
 
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::exit;
@@ -69,6 +74,24 @@ fn config_dir() -> PathBuf {
     PathBuf::from(env::var_os("MOCK_CONFIG_DIR").expect("mock: MOCK_CONFIG_DIR not set"))
 }
 
+/// Append `args` to the file named by `MOCK_CALL_LOG` as one JSON array line.
+fn log_call(args: &[String]) {
+    let Some(path) = env::var_os("MOCK_CALL_LOG") else {
+        return;
+    };
+    let line = serde_json::to_string(args).expect("mock: serialize call log entry");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| {
+            eprintln!("mock: failed to open call log {:?}: {}", path, e);
+            exit(1);
+        });
+    // Single write so concurrent invocations don't interleave within a line.
+    writeln!(file, "{}", line).expect("mock: write call log");
+}
+
 fn main() {
     let cmd_name = command_name();
     let config_dir = config_dir();
@@ -85,6 +108,7 @@ fn main() {
     });
 
     let args: Vec<String> = env::args().skip(1).collect();
+    log_call(&args);
 
     // Handle --version flag
     if args.first().map(|s| s.as_str()) == Some("--version")
