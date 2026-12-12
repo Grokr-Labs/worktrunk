@@ -32,7 +32,7 @@
 //! - `exit_code`: exit with specified code (default 0)
 //!
 //! Call log (opt-in): when `MOCK_CALL_LOG` names a file, every invocation
-//! appends its argv (without argv[0]) to it as one JSON array per line, before
+//! appends its argv (without `argv[0]`) to it as one JSON array per line, before
 //! any response is produced. Tests use it to assert which calls were made, and
 //! with which arguments.
 
