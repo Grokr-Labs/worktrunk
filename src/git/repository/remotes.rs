@@ -162,6 +162,22 @@ impl Repository {
             .filter(|url| !url.is_empty())
     }
 
+    /// Whether `origin` is hosted on github.com.
+    ///
+    /// True when either the raw configured URL or the `insteadOf`-rewritten
+    /// effective URL is on github.com (GitHub Enterprise and SSH aliases are
+    /// not). Checking both keeps an alias that git rewrites to github.com
+    /// working, and a github.com URL that git rewrites to a mirror.
+    pub fn origin_on_github_com(&self) -> bool {
+        [
+            self.remote_url("origin"),
+            self.effective_remote_url("origin"),
+        ]
+        .iter()
+        .flatten()
+        .any(|url| crate::git::url::is_github_com_url(url))
+    }
+
     /// Get the effective URL for a remote, with `url.insteadOf` rewrites applied.
     ///
     /// Uses `git remote get-url` which applies `url.insteadOf` rewrites. When no

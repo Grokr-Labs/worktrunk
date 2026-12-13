@@ -541,6 +541,23 @@ pub(crate) fn lookup_hook_configs<'a>(
     )
 }
 
+/// Number of commands `execute_hook` would run for `hook_type` (user and project
+/// hooks combined, with no name filter).
+pub(crate) fn count_hook_commands(
+    ctx: &CommandContext,
+    hook_type: HookType,
+) -> anyhow::Result<usize> {
+    let project_config = ctx.repo.load_project_config()?;
+    let user_hooks = ctx.config.hooks(ctx.project_id().as_deref());
+    let (user_config, proj_config) =
+        lookup_hook_configs(&user_hooks, project_config.as_ref(), hook_type);
+    Ok([user_config, proj_config]
+        .into_iter()
+        .flatten()
+        .map(|config| config.commands().count())
+        .sum())
+}
+
 /// Run a hook type with automatic config lookup.
 ///
 /// This is a convenience wrapper that:

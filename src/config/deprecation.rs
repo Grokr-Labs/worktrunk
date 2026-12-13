@@ -264,6 +264,8 @@ pub struct Deprecations {
     pub pre_hook_table_form: Vec<String>,
     /// Has `timeout-ms` under `[switch.picker]` (removed — picker now renders progressively)
     pub switch_picker_timeout_ms: bool,
+    /// Has `on_diverged_remote` under `[merge]` (removed — wt stops and asks the user to pull)
+    pub on_diverged_remote: bool,
 }
 
 impl Deprecations {
@@ -279,6 +281,7 @@ impl Deprecations {
             && !self.no_cd
             && self.pre_hook_table_form.is_empty()
             && !self.switch_picker_timeout_ms
+            && !self.on_diverged_remote
     }
 }
 
@@ -313,6 +316,7 @@ fn detect_deprecations_from_doc(
         no_cd: find_negated_bool_from_doc(doc, "switch", "no-cd", "cd"),
         pre_hook_table_form: find_pre_hook_table_form_from_doc(doc),
         switch_picker_timeout_ms: find_switch_picker_timeout_from_doc(doc),
+        on_diverged_remote: find_on_diverged_remote_from_doc(doc),
     }
 }
 
@@ -968,6 +972,7 @@ fn migrate_content_doc(doc: &mut toml_edit::DocumentMut) -> bool {
     modified |= migrate_negated_bool_doc(doc, "merge", "no-ff", "ff");
     modified |= migrate_negated_bool_doc(doc, "switch", "no-cd", "cd");
     modified |= migrate_switch_picker_timeout_doc(doc);
+    modified |= migrate_on_diverged_remote_doc(doc);
     modified
 }
 
@@ -1035,6 +1040,55 @@ fn migrate_switch_picker_timeout_doc(doc: &mut toml_edit::DocumentMut) -> bool {
         for (_key, project_value) in projects.iter_mut() {
             if let Some(project_table) = project_value.as_table_mut() {
                 modified |= remove_switch_picker_timeout_in(project_table);
+            }
+        }
+    }
+    modified
+}
+
+/// Whether a table (top-level or project) has `on_diverged_remote` under `[merge]`.
+fn has_on_diverged_remote(table: &toml_edit::Table) -> bool {
+    table
+        .get("merge")
+        .and_then(|m| m.as_table_like())
+        .is_some_and(|m| m.contains_key("on_diverged_remote"))
+}
+
+fn find_on_diverged_remote_from_doc(doc: &toml_edit::DocumentMut) -> bool {
+    if has_on_diverged_remote(doc.as_table()) {
+        return true;
+    }
+    doc.get("projects")
+        .and_then(|p| p.as_table())
+        .is_some_and(|projects| {
+            projects
+                .iter()
+                .filter_map(|(_, v)| v.as_table())
+                .any(has_on_diverged_remote)
+        })
+}
+
+/// Remove the key, and the `[merge]` table itself when that leaves it empty.
+fn remove_on_diverged_remote_in(table: &mut toml_edit::Table) -> bool {
+    let Some(merge) = table.get_mut("merge").and_then(|m| m.as_table_like_mut()) else {
+        return false;
+    };
+    if merge.remove("on_diverged_remote").is_none() {
+        return false;
+    }
+    if merge.is_empty() {
+        table.remove("merge");
+    }
+    true
+}
+
+/// Remove the retired `on_diverged_remote` key from `[merge]` sections.
+fn migrate_on_diverged_remote_doc(doc: &mut toml_edit::DocumentMut) -> bool {
+    let mut modified = remove_on_diverged_remote_in(doc.as_table_mut());
+    if let Some(projects) = doc.get_mut("projects").and_then(|p| p.as_table_mut()) {
+        for (_key, project_value) in projects.iter_mut() {
+            if let Some(project_table) = project_value.as_table_mut() {
+                modified |= remove_on_diverged_remote_in(project_table);
             }
         }
     }
@@ -1477,6 +1531,18 @@ pub fn format_deprecation_warnings(info: &DeprecationInfo) -> String {
             "{}",
             warning_message(cformat!(
                 "{}: <bold>switch.picker.timeout-ms</> is no longer used — the picker now renders progressively",
+                info.label
+            ))
+        );
+    }
+
+    if info.deprecations.on_diverged_remote {
+        let _ = writeln!(
+            out,
+            "{}",
+            warning_message(cformat!(
+                "{}: <bold>merge.on_diverged_remote</> is no longer used — when origin has commits \
+                 the branch lacks, `wt merge` stops and asks you to pull them",
                 info.label
             ))
         );
@@ -2709,6 +2775,7 @@ approved-commands = ["npm install"]
                 no_cd: false,
                 pre_hook_table_form: vec![],
                 switch_picker_timeout_ms: false,
+                on_diverged_remote: false,
             },
             label: "User config".to_string(),
             main_worktree_path: None,
@@ -2992,6 +3059,7 @@ pager = "delta --paging=never"
                 no_cd: false,
                 pre_hook_table_form: vec![],
                 switch_picker_timeout_ms: false,
+                on_diverged_remote: false,
             },
             label: "User config".to_string(),
             main_worktree_path: None,
@@ -3321,6 +3389,65 @@ pager = "delta"
     }
 
     #[test]
+    fn test_detect_on_diverged_remote_top_level_and_project() {
+        let top = detect_deprecations("[merge]\non_diverged_remote = \"remote-squash\"\n");
+        assert!(top.on_diverged_remote && !top.is_empty());
+        let project =
+            detect_deprecations("[projects.\"x\".merge]\non_diverged_remote = \"restack\"\n");
+        assert!(project.on_diverged_remote);
+        let absent = detect_deprecations("[merge]\nsquash = true\n");
+        assert!(!absent.on_diverged_remote);
+    }
+
+    #[test]
+    fn test_migrate_on_diverged_remote_removes_key_only() {
+        let result = migrate_content(
+            "[merge]\nsquash = true\non_diverged_remote = \"abort\"\n\n\
+             [projects.\"x\".merge]\non_diverged_remote = \"restack\"\n",
+        );
+        assert!(!result.contains("on_diverged_remote"), "{result}");
+        assert!(result.contains("squash = true"), "{result}");
+    }
+
+    #[test]
+    fn test_migrate_on_diverged_remote_drops_emptied_merge_tables() {
+        let result = migrate_content(
+            "[merge]\non_diverged_remote = \"abort\"\n\n\
+             [projects.\"x\".merge]\non_diverged_remote = \"restack\"\n\n\
+             [projects.\"y\".merge]\nsquash = true\non_diverged_remote = \"abort\"\n",
+        );
+        let doc: toml_edit::DocumentMut = result.parse().unwrap();
+        assert!(doc.get("merge").is_none(), "{result}");
+        let projects = doc["projects"].as_table().unwrap();
+        assert!(
+            projects.get("x").is_none_or(|x| x.get("merge").is_none()),
+            "{result}"
+        );
+        assert!(
+            projects["y"]["merge"]["squash"].as_bool().unwrap(),
+            "{result}"
+        );
+        assert!(!result.contains("on_diverged_remote"), "{result}");
+    }
+
+    #[test]
+    fn test_format_deprecation_warnings_on_diverged_remote() {
+        let info = DeprecationInfo {
+            config_path: std::path::PathBuf::from("test-config.toml"),
+            deprecations: Deprecations {
+                on_diverged_remote: true,
+                ..Deprecations::default()
+            },
+            label: "User config".to_string(),
+            main_worktree_path: None,
+        };
+        let output = format_deprecation_warnings(&info);
+        assert!(output.contains("merge.on_diverged_remote"), "{output}");
+        assert!(output.contains("no longer used"), "{output}");
+        assert!(output.contains("stops and asks you to pull"), "{output}");
+    }
+
+    #[test]
     fn test_detect_deprecations_includes_post_create() {
         let content = r#"
 post-create = "npm install"
@@ -3358,6 +3485,7 @@ server = "npm run dev"
                 no_cd: false,
                 pre_hook_table_form: vec![],
                 switch_picker_timeout_ms: false,
+                on_diverged_remote: false,
             },
             label: "Project config".to_string(),
             main_worktree_path: None,
@@ -3408,6 +3536,7 @@ server = "npm run dev"
                 no_cd: true,
                 pre_hook_table_form: vec![],
                 switch_picker_timeout_ms: false,
+                on_diverged_remote: false,
             },
             label: "User config".to_string(),
             main_worktree_path: None,

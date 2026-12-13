@@ -102,6 +102,8 @@
 #
 # Most flags are on by default. Set to false to change default behavior.
 #
+# When `origin` is on github.com (HTTPS or SSH), `wt merge` publishes: it pushes the branch, opens or reuses a PR and has GitHub squash-merge it, bound to the head wt verified. The pre-merge gates run locally, then wt posts a `wt/pre-merge` commit status on the pushed commit so a ruleset can require it. No CI runner gates merges. Publishing needs an authenticated `gh` and fails before pushing without one. If `origin/<target>` has moved, wt brings it in (a merge commit when the branch is already on origin, a rebase otherwise) and re-runs the gates (up to 3 times); wt never folds in commits someone else pushed to the branch: when `origin/<branch>` has a commit your branch lacks (before the gates, or any time before the status is posted), wt stops before posting or merging, lists those commits and asks you to `git pull` and re-run. Between wt's last base check and the merge call the target can still move: enable "Require branches to be up to date before merging" on the ruleset to close that window. `push_to_origin = false` opts out and merges locally; `true` also publishes to a non-github.com origin.
+#
 # [merge]
 # squash = true      # Squash commits into one (--no-squash to preserve history)
 # commit = true      # Commit uncommitted changes first (--no-commit to skip)
@@ -109,6 +111,7 @@
 # remove = true      # Remove worktree after merge (--no-remove to keep)
 # verify = true      # Run project hooks (--no-hooks to skip)
 # ff = true          # Fast-forward merge (--no-ff to create a merge commit instead)
+# push_to_origin = true   # Publish through GitHub; default: true if origin is on github.com
 #
 # ### Switch
 #

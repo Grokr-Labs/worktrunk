@@ -2,21 +2,24 @@ use anyhow::Context;
 use worktrunk::HookType;
 use worktrunk::config::{Approvals, UserConfig};
 use worktrunk::git::Repository;
-use worktrunk::styling::{eprintln, info_message};
+use worktrunk::styling::{eprintln, info_message, warning_message};
 
 use super::command_approval::approve_command_batch;
 use super::command_executor::CommandContext;
 use super::command_executor::FailureStrategy;
 use super::commit::CommitOptions;
 use super::context::CommandEnv;
-use super::hooks::{execute_hook, prepare_background_hooks, spawn_hook_pipeline};
+use super::hooks::{
+    count_hook_commands, execute_hook, prepare_background_hooks, spawn_hook_pipeline,
+};
 use super::project_config::{ApprovableCommand, collect_commands_for_hooks};
 use super::repository_ext::{
     RepositoryCliExt, check_not_default_branch, compute_integration_reason, is_primary_worktree,
 };
 use super::worktree::{
-    MergeOperations, RemoveResult, handle_no_ff_merge, handle_push, path_mismatch,
-    reconcile_and_push,
+    GatedHead, MergeOperations, ReconcileOutcome, RemoveResult, ensure_gh_auth,
+    ensure_no_foreign_commits, fetch_origin_branch, handle_no_ff_merge, handle_push,
+    origin_has_branch, path_mismatch, reconcile_and_push,
 };
 use worktrunk::git::BranchDeletionMode;
 
@@ -144,14 +147,6 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
         .into());
     }
 
-    // On the push_to_origin path the provider squash-merges the PR branch and
-    // merges it onto target, so a LOCAL squash or rebase only rewrites history and
-    // creates a divergence the provider would then merge stale (BRW-D4W7JL /
-    // BRW-GMDDRC). Disable both there; the squash MESSAGE is generated separately
-    // and handed to the provider. --no-commit also implies --no-squash.
-    let push_to_origin = resolved.merge.push_to_origin();
-    let squash_enabled = squash && commit && !push_to_origin;
-
     // Get and validate target branch (must be a branch since we're updating it)
     let target_branch = repo.require_target_branch(target)?;
     // Worktree for target is optional: if present we use it for safety checks and as destination.
@@ -163,6 +158,23 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     // pre-remove/post-remove hooks in the batch approval prompt.
     let on_target = current_branch == target_branch;
     let remove_requested = remove && !on_target;
+
+    // Publishing: wt pushes the branch, opens or reuses a PR and has GitHub
+    // squash-merge it. Default on when origin is on github.com, for humans and
+    // agents alike; `[merge] push_to_origin = false` opts out. Merging the target
+    // branch into itself has nothing to publish.
+    //
+    // On this path the provider squash-merges the PR branch onto target, so a
+    // LOCAL squash only rewrites history and creates a divergence the provider
+    // would then merge stale (BRW-D4W7JL / BRW-GMDDRC). It is disabled; the
+    // squash MESSAGE is generated separately and handed to the provider.
+    // --no-commit also implies --no-squash.
+    let publish = resolved.merge.push_to_origin(repo.origin_on_github_com()) && !on_target;
+    if publish {
+        // Before approvals, commits and gates: a missing login must not cost a gate run.
+        ensure_gh_auth(repo)?;
+    }
+    let squash_enabled = squash && commit && !publish;
 
     // Collect and approve all commands upfront for batch permission request
     let (all_commands, project_id) =
@@ -201,11 +213,11 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
         false // No dirty changes or --no-commit
     };
 
-    // push_to_origin: generate the squash commit MESSAGE (no history rewrite) to
+    // Publishing: generate the squash commit MESSAGE (no history rewrite) to
     // hand to the provider's squash-merge, so the final commit keeps the LLM
     // summary even though we no longer squash locally. Computed after any dirty
     // changes are committed above so the full range is captured.
-    let squash_message = if push_to_origin {
+    let squash_message = if publish {
         provider_squash_message(
             repo,
             &current_branch,
@@ -233,9 +245,9 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     };
 
     // Rebase onto target - track whether rebasing occurred.
-    // Skipped on push_to_origin: the provider merges onto the latest target and a
-    // local rebase would only rewrite history into a divergence (BRW-GMDDRC).
-    let rebased = if push_to_origin {
+    // Skipped when publishing: the provider merges onto the latest target. The
+    // base-moved check below rebases onto origin/<target> only when it moved.
+    let mut rebased = if publish {
         false
     } else if rebase {
         // Auto-rebase onto target
@@ -261,50 +273,79 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     // Previously these ran after reconcile_and_push — i.e. after the provider had
     // already squash-merged, too late to gate — and the old reconcile short-circuit
     // skipped them entirely (BRW-XZZCYC). Validates the final squashed/rebased state.
-    if verify {
-        let ctx = env.context(yes);
-        let mut extra: Vec<(&str, &str)> = vec![("target", target_branch.as_str())];
-        if let Some(ref p) = target_wt_path_str {
-            extra.push(("target_worktree_path", p));
-        }
-        execute_hook(
-            &ctx,
-            HookType::PreMerge,
-            &extra,
-            FailureStrategy::FailFast,
-            &[],
-            crate::output::pre_hook_display_path(ctx.worktree_path),
-        )?;
-    }
-
-    // Remote reconciliation: push the feature branch to origin with a divergence-
-    // aware strategy and let the provider squash-merge it.
     //
-    // Defaults:
-    //   - Humans (interactive): opt-in via `[merge] push_to_origin = true`.
-    //   - Agent sessions (WT_HOOK_CONTEXT or CLAUDE_AGENT_ID in env): on by default.
-    //     Explicit `push_to_origin = false` still wins.
+    // When publishing, the gates must run on a head that contains origin's current
+    // target: the provider squash-merges onto it, and wt never merges a combination
+    // the gates did not run on. A stale base is brought in before the first run; a
+    // target that moves while the gates run is brought in and the gates re-run.
+    // wt never folds in commits someone else pushed to origin/<branch>: before
+    // bringing the target in, before every gate run and again inside reconciliation
+    // (right before the status is posted) it stops, names those commits and tells
+    // the user to pull.
+    if publish && !verify {
+        eprintln!(
+            "{}",
+            warning_message(
+                "Pre-merge gates did not run; wt/pre-merge status will not be posted, so a \
+ruleset requiring it will refuse the merge"
+            )
+        );
+    }
+    if publish && !origin_target_is_current(repo, &target_branch)? {
+        rebased |= bring_in_origin_target(repo, &current_branch, &target_branch, rebase)?;
+    }
+    // Remote reconciliation: push the feature branch to origin and let the
+    // provider squash-merge it.
     //
     // When taken, the provider has already merged the feature into the target, so
     // the redundant local-merge step is skipped — but worktree cleanup and
-    // post-merge hooks below STILL run (BRW-XZZCYC). Only an OpenedDraftPr short-
-    // circuits, because no merge happened.
+    // post-merge hooks below STILL run (BRW-XZZCYC). Only an OpenedDraftPr
+    // short-circuits, because no merge happened.
+    let mut gated: Option<GatedHead> = None;
+    let mut attempt = 1;
+    let outcome = loop {
+        if publish {
+            ensure_no_foreign_commits(repo, &current_branch)?;
+        }
+        if verify {
+            let gates = run_pre_merge_gates(
+                &env.context(yes),
+                &target_branch,
+                target_wt_path_str.as_deref(),
+            )?;
+            gated = Some(GatedHead::at_head(repo, gates)?);
+        }
+        if !publish {
+            break None;
+        }
+        if origin_target_is_current(repo, &target_branch)? {
+            break Some(reconcile_and_push(
+                repo,
+                &current_branch,
+                &target_branch,
+                resolved.merge.auto_open_pr_if_missing(),
+                resolved.merge.draft(),
+                squash_message.as_deref(),
+                gated.as_ref(),
+            )?);
+        }
+        if attempt >= MAX_BASE_ATTEMPTS {
+            return Err(anyhow::anyhow!(
+                "origin/{target_branch} kept moving: it advanced after each of {attempt} attempts \
+to gate this branch against it. Nothing was pushed or merged. Re-run `wt merge` once \
+origin/{target_branch} settles."
+            ));
+        }
+        attempt += 1;
+        rebased |= bring_in_origin_target(repo, &current_branch, &target_branch, rebase)?;
+    };
     let mut remote_merged = false;
-    if push_to_origin {
-        let outcome = reconcile_and_push(
-            repo,
-            &current_branch,
-            &target_branch,
-            resolved.merge.on_diverged_remote(),
-            resolved.merge.auto_open_pr_if_missing(),
-            resolved.merge.draft(),
-            squash_message.as_deref(),
-        )?;
+    if let Some(outcome) = outcome {
         eprintln!(
             "{}",
             info_message(format!("Remote reconciliation: {outcome:?}"))
         );
-        if let crate::commands::worktree::ReconcileOutcome::OpenedDraftPr { pr_number } = &outcome {
+        if let ReconcileOutcome::OpenedDraftPr { pr_number } = &outcome {
             eprintln!(
                 "{}",
                 info_message(format!(
@@ -461,8 +502,127 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How many times the pre-merge gates may run while the target keeps moving.
+const MAX_BASE_ATTEMPTS: u32 = 3;
+
+/// Run the pre-merge gates in the feature worktree; returns how many commands ran.
+fn run_pre_merge_gates(
+    ctx: &CommandContext,
+    target_branch: &str,
+    target_worktree_path: Option<&str>,
+) -> anyhow::Result<usize> {
+    let mut extra: Vec<(&str, &str)> = vec![("target", target_branch)];
+    if let Some(p) = target_worktree_path {
+        extra.push(("target_worktree_path", p));
+    }
+    execute_hook(
+        ctx,
+        HookType::PreMerge,
+        &extra,
+        FailureStrategy::FailFast,
+        &[],
+        crate::output::pre_hook_display_path(ctx.worktree_path),
+    )?;
+    count_hook_commands(ctx, HookType::PreMerge)
+}
+
+/// Fetch `origin/<target>` and report whether HEAD already contains it.
+///
+/// Always fetches, even with `--no-fetch`: publishing needs the network anyway
+/// and a stale cached ref is exactly what this check exists to catch. The fetch
+/// names the tracking ref, so a `remote.origin.fetch` that omits the target
+/// cannot leave `origin/<target>` stale.
+fn origin_target_is_current(repo: &Repository, target_branch: &str) -> anyhow::Result<bool> {
+    fetch_origin_branch(repo, target_branch).with_context(|| {
+        format!("failed to fetch origin/{target_branch} to check the base before publishing")
+    })?;
+    repo.run_command_check(&[
+        "merge-base",
+        "--is-ancestor",
+        &format!("origin/{target_branch}"),
+        "HEAD",
+    ])
+}
+
+/// Bring `origin/<target>` into the branch; returns whether history was rewritten.
+/// Stops first if origin's copy of the branch holds a commit HEAD lacks.
+///
+/// A branch already on origin is updated by merging the target in: a rebase
+/// would rewrite commits origin holds, diverge from `origin/<branch>` and be
+/// refused as a push. A branch never pushed is rebased. `--no-rebase` refuses
+/// either way, since it asks for a branch that already contains the target.
+fn bring_in_origin_target(
+    repo: &Repository,
+    branch: &str,
+    target_branch: &str,
+    rebase_allowed: bool,
+) -> anyhow::Result<bool> {
+    // Merging the target into a branch origin leads would fold in commits no gate
+    // saw; stop (and name them) before touching the branch.
+    ensure_no_foreign_commits(repo, branch)?;
+    if !origin_has_branch(repo, branch)? {
+        rebase_onto_origin_target(target_branch, rebase_allowed)?;
+        return Ok(true);
+    }
+    if !rebase_allowed {
+        return Err(worktrunk::git::GitError::NotRebased {
+            target_branch: format!("origin/{target_branch}"),
+        }
+        .into());
+    }
+    merge_origin_target(repo, branch, target_branch)?;
+    Ok(false)
+}
+
+/// Merge `origin/<target>` into the current branch with a merge commit.
+///
+/// On a conflict the merge is aborted so the worktree is left as it was, and the
+/// error names the conflicting files and how to resolve them by hand.
+fn merge_origin_target(repo: &Repository, branch: &str, target_branch: &str) -> anyhow::Result<()> {
+    let remote_target = format!("origin/{target_branch}");
+    let wt = repo.current_worktree();
+    let Err(error) = wt.run_command(&["merge", "--no-edit", &remote_target]) else {
+        return Ok(());
+    };
+    let conflicts = wt
+        .run_command(&["diff", "--name-only", "--diff-filter=U"])
+        .unwrap_or_default();
+    let in_progress = wt
+        .run_command(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .is_ok();
+    if in_progress {
+        wt.run_command(&["merge", "--abort"])
+            .context("failed to abort the conflicted merge; run `git merge --abort` yourself")?;
+    }
+    let files = conflicts.lines().collect::<Vec<_>>().join(", ");
+    let detail = if files.is_empty() {
+        format!("{error:#}")
+    } else {
+        format!("conflicts in {files}")
+    };
+    Err(anyhow::anyhow!(
+        "origin/{branch} already exists, so wt brings {remote_target} into {branch} with a merge \
+commit rather than rewriting it, and that merge failed ({detail}). The merge was aborted and \
+nothing was pushed or merged. Resolve it yourself: run `git merge {remote_target}` in this \
+worktree, fix the conflicts, commit, then re-run `wt merge`."
+    ))
+}
+
+/// Rebase the branch onto `origin/<target>`; `--no-rebase` refuses instead.
+fn rebase_onto_origin_target(target_branch: &str, rebase_allowed: bool) -> anyhow::Result<()> {
+    let remote_target = format!("origin/{target_branch}");
+    if !rebase_allowed {
+        return Err(worktrunk::git::GitError::NotRebased {
+            target_branch: remote_target,
+        }
+        .into());
+    }
+    super::step_commands::handle_rebase(Some(&remote_target))?;
+    Ok(())
+}
+
 /// BRW-GMDDRC: generate the squash commit message for the provider's squash-merge
-/// on the `push_to_origin` path, WITHOUT rewriting local history (the provider does
+/// on the publish path, WITHOUT rewriting local history (the provider does
 /// the actual squash). Returns `None` when there is nothing to squash (≤1 commit
 /// ahead of target), in which case the provider falls back to the PR title.
 fn provider_squash_message(
@@ -499,12 +659,9 @@ fn provider_squash_message(
 fn squash_pr_number(outcome: &super::worktree::ReconcileOutcome) -> Option<u32> {
     use super::worktree::ReconcileOutcome::*;
     match outcome {
-        FirstPush { pr_number }
-        | AlreadyPushed { pr_number }
-        | FastForwardPushed { pr_number }
-        | RebasedAndPushed { pr_number }
-        | RemoteSquashed { pr_number } => Some(*pr_number),
-        Restacked { new_pr, .. } => Some(*new_pr),
+        FirstPush { pr_number } | AlreadyPushed { pr_number } | FastForwardPushed { pr_number } => {
+            Some(*pr_number)
+        }
         OpenedDraftPr { .. } => None,
     }
 }

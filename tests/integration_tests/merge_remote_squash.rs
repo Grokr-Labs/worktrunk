@@ -1,22 +1,33 @@
-//! BRW-3ECXCH regression coverage.
+//! `wt merge` on the `push_to_origin` path, driven against a local bare origin
+//! and a mock `gh`:
 //!
-//! `wt merge` on the `push_to_origin` path with `on_diverged_remote =
-//! "remote-squash"` used to squash-merge the PR's REMOTE head even when local
-//! HEAD carried commits the remote lacked, silently dropping them. These tests
-//! drive the real `wt merge` against a local bare origin and a mock `gh`:
-//!
-//! 1. A remote head whose tree differs from local HEAD is refused before any
-//!    GitHub merge call, naming the unpushed commits.
-//! 2. A diverged remote with an equal tree (local squash of the same content)
-//!    still merges, and the merge is bound to the remote head sha.
-//! 3. Every path binds the merge to the head sha via the `sha` parameter.
-//! 4. A squash commit that dropped gated content fails the command loudly, issues
+//! 1. A commit on origin's branch that local HEAD lacks (origin ahead, diverged,
+//!    or an equal-tree empty commit) stops the merge before gating and again
+//!    during reconciliation: it names the commits, says to `git pull`, and posts,
+//!    merges, deletes and restacks nothing. wt never folds such a commit in.
+//! 2. Every merge binds the PUT to the pushed head sha via the `sha` parameter.
+//! 3. A squash commit that dropped gated content fails the command loudly, issues
 //!    no DELETE and keeps the local worktree.
-//! 5. HTTP 409 (head moved) reports that nothing was merged; other failures
+//! 4. HTTP 409 (head moved) reports that nothing was merged; other failures
 //!    (a timeout on PR #1409) are not mistaken for it.
-//! 6. An equal-tree remote head based on an older target is refused before gh.
-//! 7. A failed branch DELETE is not swallowed; the restack path binds and
-//!    verifies; verify runs between the PUT and the DELETE.
+//! 5. A failed branch DELETE is not swallowed; verify runs between the PUT and
+//!    the DELETE.
+//! 6. Publishing is the default for a github.com origin (human or agent), a
+//!    non-GitHub origin or `push_to_origin = false` merges locally, and `gh` must
+//!    be authenticated before anything is pushed.
+//! 7. The gates run on a head that contains origin's target: a moved target is
+//!    rebased onto and the gates re-run (at most 3 runs), and `wt/pre-merge` is
+//!    posted on the pushed head before the squash-merge PUT.
+//! 8. A ruleset refusal of the PUT names its cause and the remedy, and says
+//!    whether wt posted the status.
+//! 9. A branch already on origin is updated by merging the moved target in (a
+//!    fast-forward push), never by a rewrite; a conflict stops cleanly.
+//! 10. The base check reads what it just fetched, even when `remote.origin.fetch`
+//!     omits the target.
+//!
+//! The mock `gh` publishes the squash it reports to origin's target as a side
+//! effect of the merge PUT, as GitHub does, and the squash commit exists nowhere
+//! else beforehand: post-merge verification only passes when wt really fetched it.
 //!
 //! The mock `gh` records every call (`MOCK_CALL_LOG`), and `GIT_TRACE` is pointed
 //! at the same file so the order of wt's git reads relative to gh calls is
@@ -34,14 +45,6 @@ use std::process::Output;
 const MERGE_CONFIG: &str = r#"
 [merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
-auto_open_pr_if_missing = false
-"#;
-
-const RESTACK_CONFIG: &str = r#"
-[merge]
-push_to_origin = true
-on_diverged_remote = "restack"
 auto_open_pr_if_missing = false
 "#;
 
@@ -57,27 +60,33 @@ struct Scenario {
 struct MockGh {
     /// Open PR number returned by `gh pr list`.
     pr: u32,
+    /// `gh auth status`.
+    auth: MockResponse,
+    /// The `wt/pre-merge` commit status POST.
+    post: MockResponse,
     put: MockResponse,
     delete: MockResponse,
+    /// Whether the merge PUT also publishes the squash sha it reports to origin's
+    /// target, as GitHub does. Off only to prove that verification needs it.
+    publish_squash: bool,
 }
 
 impl Default for MockGh {
     fn default() -> Self {
         Self {
             pr: 17,
+            auth: MockResponse::exit(0),
+            post: MockResponse::exit(0),
             put: MockResponse::exit(1),
             delete: MockResponse::exit(0),
+            publish_squash: true,
         }
     }
 }
 
-fn scenario(repo: TestRepo) -> Scenario {
-    scenario_with_config(repo, MERGE_CONFIG)
-}
-
-fn scenario_with_config(mut repo: TestRepo, config: &str) -> Scenario {
+fn scenario(mut repo: TestRepo) -> Scenario {
     repo.setup_remote("main");
-    repo.write_test_config(config);
+    repo.write_test_config(MERGE_CONFIG);
     let wt = repo.add_worktree_with_commit("feature", "f.txt", "v1", "commit A");
     repo.run_git_in(&wt, &["push", "-u", "origin", "feature"]);
     repo.setup_mock_gh();
@@ -103,17 +112,83 @@ fall through to the real gh)"
         );
         MockConfig::new("gh")
             .version("gh version 2.0.0 (mock)")
-            .command("auth", MockResponse::exit(0))
+            .command("auth", gh.auth)
             .command("pr list", MockResponse::output(&format!("{}\n", gh.pr)))
             .command("pr close", MockResponse::exit(0))
             .command(
                 "pr create",
                 MockResponse::output("https://github.com/o/r/pull/18\n"),
             )
+            .command("api -X POST", gh.post)
             .command("api -X PUT", gh.put)
             .command("api -X DELETE", gh.delete)
             .command("_default", MockResponse::exit(1))
             .write(self.repo.mock_bin_path().expect("mock bin dir"));
+        if gh.publish_squash {
+            self.install_squash_publisher();
+        }
+    }
+
+    /// Wrap the mock `gh` so a successful merge PUT publishes the squash sha it
+    /// printed to origin's `main`, the way GitHub's merge does.
+    ///
+    /// The mock itself runs unchanged (same config, same call log); only the
+    /// `gh api -X PUT` case gets the extra step. The squash commit is pushed from
+    /// the scratch object store, so origin is the only place it lands.
+    fn install_squash_publisher(&self) {
+        let bin = self.repo.mock_bin_path().expect("mock bin dir");
+        let wrapper = bin.join("gh");
+        let stub = std::fs::read_link(&wrapper).expect("mock gh is a symlink to mock-stub");
+        // The stub reads its config by argv[0]'s file stem, so it keeps the name `gh`.
+        let real_dir = bin.join("real-gh");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("gh");
+        let _ = std::fs::remove_file(&real);
+        std::os::unix::fs::symlink(stub, &real).unwrap();
+        std::fs::remove_file(&wrapper).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+"api -X PUT "*) ;;
+*) exec '{real}' "$@" ;;
+esac
+unset GIT_TRACE
+out=$('{real}' "$@")
+rc=$?
+printf '%s' "$out"
+if [ "$rc" -eq 0 ] && git --git-dir='{scratch}' cat-file -e "$out^{{commit}}" 2>/dev/null; then
+  git --git-dir='{scratch}' push -q '{origin}' "$out:refs/heads/main" || {{
+    echo "mock gh: publishing the squash commit to origin failed" >&2
+    exit 97
+  }}
+fi
+exit "$rc"
+"#,
+            real = real.display(),
+            scratch = self.squash_scratch().display(),
+            origin = self.repo.remote_path().expect("bare origin").display(),
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A bare repo whose object store borrows the local repo's objects. Squash
+    /// commits are created here so the local repo does not have them until wt
+    /// fetches them from origin.
+    fn squash_scratch(&self) -> PathBuf {
+        let scratch = self.repo.home_path().join("squash-scratch");
+        if !scratch.exists() {
+            self.repo
+                .run_git(&["init", "-q", "--bare", scratch.to_str().unwrap()]);
+            let objects = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+            std::fs::write(
+                scratch.join("objects/info/alternates"),
+                format!("{objects}/objects\n"),
+            )
+            .unwrap();
+        }
+        scratch
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -126,14 +201,37 @@ fall through to the real gh)"
         self.repo.git_output(&full)
     }
 
-    /// Create a commit with `tree` on top of `main` and publish it as
-    /// `origin/main`, standing in for the squash commit GitHub would create.
+    /// Create a commit with `tree` on top of `main`, standing in for the squash
+    /// commit GitHub would create. It lives only in the scratch object store until
+    /// the mock merge PUT publishes it to origin: publishing it earlier would look
+    /// like a target that moved, and keeping it in the local repo would let
+    /// verification pass without wt ever fetching it.
     fn seed_squash_commit(&self, tree: &str) -> String {
         let main = self.git(&["rev-parse", "main"]);
-        let sha = self.git(&["commit-tree", tree, "-p", &main, "-m", "squash"]);
-        self.repo
-            .run_git(&["push", "origin", &format!("{sha}:refs/heads/main")]);
-        sha
+        self.commit_squash(tree, &main)
+    }
+
+    fn commit_squash(&self, tree: &str, parent: &str) -> String {
+        let scratch = self.squash_scratch();
+        self.git(&[
+            "--git-dir",
+            scratch.to_str().unwrap(),
+            "commit-tree",
+            tree,
+            "-p",
+            parent,
+            "-m",
+            "squash",
+        ])
+    }
+
+    /// Origin's `main` tip.
+    fn origin_main(&self) -> String {
+        self.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .expect("origin has main")
+            .to_string()
     }
 
     /// `wt merge` keeping the worktree (`--no-remove`).
@@ -211,7 +309,7 @@ fn recreate_with_unpushed_commits(s: &Scenario) {
 }
 
 #[rstest]
-fn incident_refuses_and_never_puts(repo: TestRepo) {
+fn diverged_origin_stops_and_never_puts(repo: TestRepo) {
     let s = scenario(repo);
     recreate_with_unpushed_commits(&s);
     s.mock_gh(MockResponse::output("0".repeat(40).as_str()));
@@ -220,15 +318,14 @@ fn incident_refuses_and_never_puts(repo: TestRepo) {
 
     let out = s.merge();
 
-    assert!(
-        !out.status.success(),
-        "must refuse; stderr: {}",
-        stderr(&out)
-    );
+    assert!(!out.status.success(), "must stop; stderr: {}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("commit B unpushed"), "names B: {err}");
-    assert!(err.contains("commit C unpushed"), "names C: {err}");
-    assert!(err.contains("restack"), "recovery named: {err}");
+    assert!(
+        err.contains(&origin_feature_before[..7]),
+        "names origin's commit: {err}"
+    );
+    assert!(err.contains("commit A"), "names its subject: {err}");
+    assert!(err.contains("git pull"), "remedy named: {err}");
     assert!(
         s.put_call().is_none(),
         "no merge PUT may be made: {:?}",
@@ -243,7 +340,7 @@ fn incident_refuses_and_never_puts(repo: TestRepo) {
 }
 
 #[rstest]
-fn equal_tree_diverged_merges_bound_to_remote_sha(repo: TestRepo) {
+fn equal_tree_diverged_origin_stops_with_no_special_case(repo: TestRepo) {
     let s = scenario(repo);
     // Remote: A then B. Local: one squashed commit with the same final tree.
     s.repo.commit_in_worktree(&s.wt, "b.txt", "b", "commit B");
@@ -251,31 +348,23 @@ fn equal_tree_diverged_merges_bound_to_remote_sha(repo: TestRepo) {
     let remote_head = s.git_in_wt(&["rev-parse", "origin/feature"]);
     s.repo.run_git_in(&s.wt, &["reset", "--soft", "main"]);
     s.repo.run_git_in(&s.wt, &["commit", "-m", "squashed A+B"]);
-    let local_head = s.git_in_wt(&["rev-parse", "HEAD"]);
-    assert_ne!(remote_head, local_head);
-
-    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
-    let squash = s.seed_squash_commit(&tree);
-    s.mock_gh(MockResponse::output(&squash));
+    assert_ne!(remote_head, s.git_in_wt(&["rev-parse", "HEAD"]));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD^{tree}"]),
+        s.git_in_wt(&["rev-parse", "origin/feature^{tree}"]),
+        "the trees are equal"
+    );
+    s.mock_gh(MockResponse::output("0".repeat(40).as_str()));
 
     let out = s.merge();
 
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("RemoteSquashed"), "{}", stderr(&out));
-    let put = s.put_call().expect("PUT recorded");
-    assert_eq!(
-        sha_arg(&put),
-        Some(remote_head.as_str()),
-        "merge bound to the remote head, not local HEAD: {put:?}"
-    );
-    assert_ne!(sha_arg(&put), Some(local_head.as_str()));
-    let calls = s.calls();
-    let put_at = calls.iter().position(|c| c.contains(&"PUT".to_string()));
-    let delete_at = calls.iter().position(|c| c.contains(&"DELETE".to_string()));
-    assert!(
-        put_at.unwrap() < delete_at.expect("DELETE recorded"),
-        "{calls:?}"
-    );
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("commit B"), "names origin's commit: {err}");
+    assert!(err.contains("git pull"), "{err}");
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+    assert!(!s.has_delete(), "no DELETE: {:?}", s.calls());
+    assert_eq!(s.git(&["rev-parse", "origin/feature"]), remote_head);
 }
 
 #[rstest]
@@ -296,6 +385,42 @@ fn in_sync_put_carries_head_sha(repo: TestRepo) {
         "PUT prints the squash sha: {put:?}"
     );
     assert!(s.has_delete(), "branch deleted after verified merge");
+    assert_eq!(
+        s.origin_main(),
+        squash,
+        "the merge PUT published the squash to origin"
+    );
+    assert_eq!(
+        s.git(&["rev-parse", "main"]),
+        squash,
+        "local main advanced to the fetched squash"
+    );
+}
+
+#[rstest]
+fn a_squash_that_never_reaches_origin_fails_verification(repo: TestRepo) {
+    // Negative control for the verify tests: the mock reports a valid squash sha
+    // but does not publish it. wt's fetch then has nothing to bring in, so
+    // verification must fail rather than pass on a locally seeded object.
+    let s = scenario(repo);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    let origin_main_before = s.origin_main();
+    s.mock_gh_with(MockGh {
+        put: MockResponse::output(&squash),
+        publish_squash: false,
+        ..MockGh::default()
+    });
+
+    let out = s.merge();
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("not present"), "{err}");
+    assert!(err.contains("failed verification"), "{err}");
+    assert!(s.put_call().is_some(), "the PUT was reached");
+    assert!(!s.has_delete(), "no DELETE: {:?}", s.calls());
+    assert_eq!(s.origin_main(), origin_main_before, "nothing published");
 }
 
 #[rstest]
@@ -358,6 +483,11 @@ fn verify_fails_loudly_on_dropped_content(repo: TestRepo) {
         "no worktree removal started: {err}"
     );
     assert!(Path::new(&s.wt).exists(), "local worktree kept");
+    assert_eq!(
+        s.origin_main(),
+        squash,
+        "the squash reached origin, so the dropped content is what failed verification"
+    );
 }
 
 #[rstest]
@@ -427,113 +557,6 @@ fn non_hex_put_output_fails_naming_the_pr(repo: TestRepo) {
     assert!(err.contains("may have been merged"), "{err}");
     assert!(s.put_call().is_some(), "PUT reached: {:?}", s.calls());
     assert!(!s.has_delete(), "no DELETE without a squash sha");
-}
-
-#[rstest]
-fn restack_put_carries_new_branch_head_and_verifies(repo: TestRepo) {
-    let s = scenario_with_config(repo, RESTACK_CONFIG);
-    recreate_with_unpushed_commits(&s);
-    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
-    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
-    let squash = s.seed_squash_commit(&tree);
-    s.mock_gh_with(MockGh {
-        put: MockResponse::output(&squash),
-        ..MockGh::default()
-    });
-
-    let out = s.merge();
-
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("Restacked"), "{}", stderr(&out));
-    assert_eq!(
-        s.git(&["rev-parse", "origin/feature-v2"]),
-        head,
-        "-v2 branch pushed from HEAD"
-    );
-    let put = s.put_call().expect("PUT recorded");
-    assert!(
-        put.iter().any(|a| a.ends_with("/pulls/18/merge")),
-        "replacement PR is merged: {put:?}"
-    );
-    assert_eq!(
-        sha_arg(&put),
-        Some(head.as_str()),
-        "bound to -v2 head: {put:?}"
-    );
-    let calls = s.calls();
-    let put_at = calls.iter().position(|c| c.contains(&"PUT".to_string()));
-    let delete_at = calls.iter().position(|c| c.contains(&"DELETE".to_string()));
-    assert!(
-        put_at.unwrap() < delete_at.expect("DELETE recorded"),
-        "{calls:?}"
-    );
-}
-
-#[rstest]
-fn restack_verify_failure_blocks_delete(repo: TestRepo) {
-    let s = scenario_with_config(repo, RESTACK_CONFIG);
-    recreate_with_unpushed_commits(&s);
-    let main_tree = s.git(&["rev-parse", "main^{tree}"]);
-    let squash = s.seed_squash_commit(&main_tree);
-    s.mock_gh_with(MockGh {
-        put: MockResponse::output(&squash),
-        ..MockGh::default()
-    });
-
-    let out = s.merge();
-
-    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
-    let err = stderr(&out);
-    assert!(err.contains(&squash), "names the squash commit: {err}");
-    assert!(err.contains("failed verification"), "{err}");
-    assert!(s.put_call().is_some());
-    assert!(!s.has_delete(), "no DELETE: {:?}", s.calls());
-}
-
-#[rstest]
-fn equal_tree_head_based_on_older_target_refused_before_any_gh_call(repo: TestRepo) {
-    let s = scenario(repo);
-    // Remote: A, B on main M1. Target then advances to M2 and local is
-    // re-squashed onto M2 with the same tree as the remote head.
-    s.repo.commit_in_worktree(&s.wt, "b.txt", "b", "commit B");
-    s.repo.run_git_in(&s.wt, &["push", "origin", "feature"]);
-    s.repo
-        .commit_in_worktree(s.repo.root_path(), "m2.txt", "m2", "M2 on main");
-    s.repo.run_git(&["push", "origin", "main"]);
-    s.repo.run_git_in(&s.wt, &["reset", "--soft", "main"]);
-    s.repo
-        .run_git_in(&s.wt, &["commit", "-m", "squashed A+B on M2"]);
-    assert_eq!(
-        s.git_in_wt(&["rev-parse", "HEAD^{tree}"]),
-        s.git_in_wt(&["rev-parse", "origin/feature^{tree}"]),
-        "the equal-tree guard alone would pass"
-    );
-    s.mock_gh(MockResponse::output("0".repeat(40).as_str()));
-    let origin_main_before = s.git(&["rev-parse", "origin/main"]);
-    let origin_feature_before = s.git(&["rev-parse", "origin/feature"]);
-
-    let out = s.merge();
-
-    assert!(
-        !out.status.success(),
-        "must refuse; stderr: {}",
-        stderr(&out)
-    );
-    let err = stderr(&out);
-    assert!(err.contains("refusing to squash-merge"), "{err}");
-    assert!(err.contains("older main"), "reason named: {err}");
-    assert!(err.contains("restack"), "recovery named: {err}");
-    assert!(
-        s.calls().iter().all(|c| !c.contains(&"PUT".to_string())),
-        "no PUT: {:?}",
-        s.calls()
-    );
-    assert!(!s.has_delete(), "no DELETE: {:?}", s.calls());
-    assert_eq!(s.git(&["rev-parse", "origin/main"]), origin_main_before);
-    assert_eq!(
-        s.git(&["rev-parse", "origin/feature"]),
-        origin_feature_before
-    );
 }
 
 #[rstest]
@@ -617,4 +640,892 @@ fn put_409_reports_nothing_merged(repo: TestRepo) {
     assert!(err.contains("nothing was merged"), "{err}");
     assert!(err.contains("head moved"), "{err}");
     assert!(!s.has_delete(), "no DELETE after a refused merge");
+}
+
+// ---- Publishing by default (BRW-5CK4QV) ----
+
+/// A `github.com` origin URL that git rewrites to the local bare origin, so
+/// the repo looks GitHub-hosted to wt while every push stays local.
+const GITHUB_URL: &str = "https://github.com/o/r.git";
+
+/// Like `scenario`, but `origin` is a github.com URL and `feature`
+/// (commit A) is only pushed when `push_feature` is set.
+fn github_scenario(mut repo: TestRepo, config: &str, push_feature: bool) -> Scenario {
+    repo.setup_remote("main");
+    repo.write_test_config(config);
+    let wt = repo.add_worktree_with_commit("feature", "f.txt", "v1", "commit A");
+    let bare = repo.remote_path().expect("bare origin").to_path_buf();
+    repo.run_git(&["config", "remote.origin.url", GITHUB_URL]);
+    repo.run_git(&[
+        "config",
+        &format!("url.{}.insteadOf", bare.display()),
+        GITHUB_URL,
+    ]);
+    if push_feature {
+        repo.run_git_in(&wt, &["push", "-u", "origin", "feature"]);
+    }
+    repo.setup_mock_gh();
+    let call_log = repo.home_path().join("gh-calls.log");
+    Scenario { repo, wt, call_log }
+}
+
+/// A user config with one pre-merge gate and no `push_to_origin`.
+fn gated_config(gate: &str) -> String {
+    format!("[pre-merge]\ncheck = \"{gate}\"\n")
+}
+
+impl Scenario {
+    /// `wt merge` with hooks enabled (the gates run).
+    fn merge_gated(&self, extra: &[&str]) -> Output {
+        self.repo
+            .wt_command()
+            .args(["merge", "main", "--yes", "--no-remove"])
+            .args(extra)
+            .env("MOCK_CALL_LOG", &self.call_log)
+            .current_dir(&self.wt)
+            .output()
+            .expect("wt merge")
+    }
+
+    /// The squash commit GitHub would make from `head` onto `parent`.
+    fn squash_onto(&self, parent: &str, head: &str) -> String {
+        let merged = self.git(&["merge-tree", "--write-tree", parent, head]);
+        let tree = merged.lines().next().expect("merge-tree tree").trim();
+        self.commit_squash(tree, parent)
+    }
+
+    /// Argv of the first recorded `gh` call whose argv contains `word`.
+    fn call_with(&self, word: &str) -> Option<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .find(|c| c.iter().any(|a| a == word))
+    }
+
+    fn position_of(&self, word: &str) -> Option<usize> {
+        self.calls()
+            .iter()
+            .position(|c| c.iter().any(|a| a == word))
+    }
+
+    fn origin_has(&self, branch: &str) -> bool {
+        !self
+            .git(&["ls-remote", "--heads", "origin", branch])
+            .is_empty()
+    }
+}
+
+/// Script that pushes commits to origin's `main` from a scratch clone, standing
+/// in for someone else landing work while wt's gates run.
+///
+/// Args: origin, scratch dir, counter file, number of runs that move main.
+/// Run `n` (1-based) of the gate pushes a new commit while `n <= moves`.
+fn write_mover(repo: &TestRepo) -> PathBuf {
+    let script = repo.home_path().join("mover.sh");
+    std::fs::write(
+        &script,
+        r#"set -e
+origin="$1"; scratch="$2"; counter="$3"; moves="$4"
+n=$(cat "$counter" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$counter"
+if [ "$n" -le "$moves" ]; then
+  clone="$scratch/clone-$n"
+  git clone -q "$origin" "$clone"
+  git -C "$clone" config user.email t@example.com
+  git -C "$clone" config user.name t
+  echo "$n" > "$clone/moved-$n.txt"
+  git -C "$clone" add .
+  git -C "$clone" commit -q -m "main moved $n"
+  git -C "$clone" push -q origin HEAD:main
+fi
+"#,
+    )
+    .unwrap();
+    script
+}
+
+fn mover_gate(repo: &TestRepo, script: &Path, moves: u32) -> (String, PathBuf) {
+    let origin = repo.remote_path().expect("bare origin");
+    let scratch = repo.home_path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let counter = repo.home_path().join("gate-runs");
+    let gate = format!(
+        "sh '{}' '{}' '{}' '{}' {moves}",
+        script.display(),
+        origin.display(),
+        scratch.display(),
+        counter.display()
+    );
+    (gate, counter)
+}
+
+fn gate_runs(counter: &Path) -> u32 {
+    std::fs::read_to_string(counter)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+#[rstest]
+fn human_github_origin_publishes_by_default(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    s.mock_gh(MockResponse::output(&squash));
+
+    let out = s.merge();
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("FirstPush"), "{}", stderr(&out));
+    assert!(s.origin_has("feature"), "branch pushed");
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+}
+
+#[rstest]
+fn non_github_origin_merges_locally(repo: TestRepo) {
+    let mut repo = repo;
+    repo.setup_remote("main");
+    repo.write_test_config("");
+    let wt = repo.add_worktree_with_commit("feature", "f.txt", "v1", "commit A");
+    repo.setup_mock_gh();
+    let call_log = repo.home_path().join("gh-calls.log");
+    let s = Scenario { repo, wt, call_log };
+    s.mock_gh(MockResponse::exit(1));
+    let main_before = s.git(&["rev-parse", "main"]);
+
+    let out = s.run_merge(&["--no-remove", "--no-squash"]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(s.calls().is_empty(), "no gh call: {:?}", s.calls());
+    assert_ne!(s.git(&["rev-parse", "main"]), main_before, "main advanced");
+    assert!(!s.origin_has("feature"), "nothing pushed");
+}
+
+#[rstest]
+fn explicit_false_opts_out_on_a_github_origin(repo: TestRepo) {
+    let s = github_scenario(repo, "[merge]\npush_to_origin = false\n", false);
+    s.mock_gh(MockResponse::exit(1));
+    let main_before = s.git(&["rev-parse", "main"]);
+
+    let out = s.run_merge(&["--no-remove", "--no-squash"]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        s.calls().is_empty(),
+        "no gh call, not even auth: {:?}",
+        s.calls()
+    );
+    assert_ne!(s.git(&["rev-parse", "main"]), main_before, "main advanced");
+    assert!(!s.origin_has("feature"), "nothing pushed");
+}
+
+#[rstest]
+fn unauthenticated_gh_fails_before_anything_is_pushed_or_committed(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    std::fs::write(s.wt.join("dirty.txt"), "uncommitted").unwrap();
+    let head_before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    s.mock_gh_with(MockGh {
+        auth: MockResponse::exit(1).with_stderr("You are not logged into any GitHub hosts"),
+        ..MockGh::default()
+    });
+
+    let out = s.merge();
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("gh auth login"), "fix named: {err}");
+    assert!(
+        err.contains("push_to_origin = false"),
+        "opt-out named: {err}"
+    );
+    assert!(err.contains("not authenticated"), "{err}");
+    assert!(
+        s.calls()
+            .iter()
+            .all(|c| c.first().map(String::as_str) == Some("auth")),
+        "only the auth probe ran: {:?}",
+        s.calls()
+    );
+    assert!(!s.origin_has("feature"), "nothing pushed");
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        head_before,
+        "no commit made"
+    );
+}
+
+#[rstest]
+fn status_is_posted_on_the_pushed_sha_before_the_put(repo: TestRepo) {
+    let s = github_scenario(repo, &gated_config("true"), false);
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    s.mock_gh(MockResponse::output(&squash));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let post = s.call_with("POST").expect("status POST recorded");
+    assert!(
+        post.contains(&format!("repos/:owner/:repo/statuses/{head}")),
+        "posted on the pushed head: {post:?}"
+    );
+    assert!(
+        post.contains(&"context=wt/pre-merge".to_string()),
+        "{post:?}"
+    );
+    assert!(post.contains(&"state=success".to_string()), "{post:?}");
+    let description = post
+        .iter()
+        .find_map(|a| a.strip_prefix("description="))
+        .expect("description");
+    assert!(
+        description.contains("1 gate"),
+        "gate count listed: {description}"
+    );
+    assert!(description.chars().count() <= 140, "{description}");
+    assert!(
+        s.position_of("POST").unwrap() < s.position_of("PUT").unwrap(),
+        "status precedes the merge: {:?}",
+        s.calls()
+    );
+}
+
+#[rstest]
+fn status_post_failure_blocks_the_merge(repo: TestRepo) {
+    let s = github_scenario(repo, &gated_config("true"), false);
+    s.mock_gh_with(MockGh {
+        post: MockResponse::exit(1).with_stderr("gh: Resource not accessible (HTTP 403)"),
+        ..MockGh::default()
+    });
+
+    let out = s.merge_gated(&[]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("wt/pre-merge"), "{err}");
+    assert!(err.contains("nothing was merged"), "{err}");
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+}
+
+#[rstest]
+fn no_hooks_posts_no_status_and_warns(repo: TestRepo) {
+    let s = github_scenario(repo, &gated_config("true"), false);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    s.mock_gh(MockResponse::output(&squash));
+
+    let out = s.merge();
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(s.call_with("POST").is_none(), "no status: {:?}", s.calls());
+    assert!(
+        stderr(&out).contains("wt/pre-merge status will not be posted"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[rstest]
+fn moved_base_is_rebased_onto_and_the_gates_run_again(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    // A commit on a scratch clone that the gate pushes to origin/main on its
+    // first run, i.e. after wt has already gated a head without it.
+    let scratch = s.repo.home_path().join("prepared");
+    let origin = s.repo.remote_path().unwrap().to_path_buf();
+    s.repo.run_git(&[
+        "clone",
+        "-q",
+        origin.to_str().unwrap(),
+        scratch.to_str().unwrap(),
+    ]);
+    s.repo
+        .run_git_in(&scratch, &["config", "user.email", "t@example.com"]);
+    s.repo.run_git_in(&scratch, &["config", "user.name", "t"]);
+    s.repo
+        .commit_in_worktree(&scratch, "moved.txt", "m", "main moved");
+    let moved = s.git(&["-C", scratch.to_str().unwrap(), "rev-parse", "HEAD"]);
+    s.repo
+        .run_git(&["fetch", "-q", scratch.to_str().unwrap(), "HEAD"]);
+
+    let counter = s.repo.home_path().join("gate-runs");
+    let script = s.repo.home_path().join("push-prepared.sh");
+    std::fs::write(
+        &script,
+        r#"set -e
+n=$(cat "$2" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$2"
+if [ "$n" -eq 1 ]; then git -C "$1" push -q origin HEAD:main; fi
+"#,
+    )
+    .unwrap();
+    s.repo.write_test_config(&gated_config(&format!(
+        "sh '{}' '{}' '{}'",
+        script.display(),
+        scratch.display(),
+        counter.display()
+    )));
+    let feature = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let squash = s.squash_onto(&moved, &feature);
+    s.mock_gh(MockResponse::output(&squash));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        gate_runs(&counter),
+        2,
+        "gates re-ran once: {}",
+        stderr(&out)
+    );
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    assert_ne!(head, feature, "branch was rebased");
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(
+        sha_arg(&put),
+        Some(head.as_str()),
+        "merged the gated head: {put:?}"
+    );
+    assert_eq!(
+        s.git_in_wt(&["merge-base", &moved, &head]),
+        moved,
+        "the moved target is in the merged head's history"
+    );
+    let post = s.call_with("POST").expect("status POST");
+    assert!(
+        post.contains(&format!("repos/:owner/:repo/statuses/{head}")),
+        "status is on the rebased head: {post:?}"
+    );
+}
+
+#[rstest]
+fn base_that_keeps_moving_fails_after_three_gate_runs(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    let script = write_mover(&s.repo);
+    let (gate, counter) = mover_gate(&s.repo, &script, 99);
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::exit(1));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("origin/main kept moving"), "{err}");
+    assert_eq!(gate_runs(&counter), 3, "three gate runs, then stop: {err}");
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+    assert!(s.call_with("POST").is_none(), "no status: {:?}", s.calls());
+    assert!(!s.origin_has("feature"), "nothing was pushed");
+}
+
+#[rstest]
+fn stale_base_is_rebased_before_the_first_gate_run(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    s.repo
+        .commit_in_worktree(s.repo.root_path(), "m2.txt", "m2", "M2 on main");
+    s.repo.run_git(&["push", "origin", "main"]);
+    let moved = s.git(&["rev-parse", "origin/main"]);
+    s.repo.run_git(&["reset", "--hard", "HEAD~1"]);
+    let feature = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let squash = s.squash_onto(&moved, &feature);
+    s.mock_gh(MockResponse::output(&squash));
+    s.repo.write_test_config(&gated_config(&format!(
+        "echo gate >> '{}'",
+        s.repo.home_path().join("gate-runs").display()
+    )));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let runs = std::fs::read_to_string(s.repo.home_path().join("gate-runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "one gate run on the rebased head");
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    assert_eq!(s.git_in_wt(&["merge-base", &moved, &head]), moved);
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+}
+
+#[rstest]
+fn no_rebase_refuses_a_moved_target_naming_origin(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    s.repo
+        .commit_in_worktree(s.repo.root_path(), "m2.txt", "m2", "M2 on main");
+    s.repo.run_git(&["push", "origin", "main"]);
+    s.repo.run_git(&["reset", "--hard", "HEAD~1"]);
+    s.mock_gh(MockResponse::exit(1));
+
+    let out = s.merge_gated(&["--no-rebase"]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("origin/main"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("not rebased"), "{}", stderr(&out));
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+    assert!(!s.origin_has("feature"), "nothing was pushed");
+}
+
+#[rstest]
+fn ruleset_refusal_names_the_cause_and_remedy(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    s.mock_gh(MockResponse::exit(1).with_stderr(
+        "gh: Repository rule violations found\n\nRequired status check \"build\" is expected.\n\
+ (HTTP 405)",
+    ));
+
+    let out = s.merge();
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("\"build\""), "names the check: {err}");
+    assert!(err.contains("wt/pre-merge"), "names the remedy: {err}");
+    assert!(err.contains("[[pre-merge]]"), "{err}");
+    assert!(s.put_call().is_some(), "PUT reached");
+    assert!(!s.has_delete(), "no DELETE after a refused merge");
+}
+
+// ---- Round 2: gated trees, merge-in for pushed branches, base fetch, ruleset text ----
+
+impl Scenario {
+    /// A scratch clone of origin with one new commit on top of `branch`, and the
+    /// commit's objects fetched into the local repo (into FETCH_HEAD only, so no
+    /// tracking ref moves). Returns the clone and the commit sha.
+    fn prepared_commit(&self, name: &str, branch: &str, file: &str) -> (PathBuf, String) {
+        let clone = self.repo.home_path().join(format!("prepared-{name}"));
+        let origin = self.repo.remote_path().expect("bare origin");
+        self.repo.run_git(&[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ]);
+        self.repo
+            .run_git_in(&clone, &["config", "user.email", "t@example.com"]);
+        self.repo.run_git_in(&clone, &["config", "user.name", "t"]);
+        if branch != "main" {
+            self.repo.run_git_in(
+                &clone,
+                &["checkout", "-q", "-b", branch, &format!("origin/{branch}")],
+            );
+        }
+        self.repo
+            .commit_in_worktree(&clone, file, &format!("{file} from {name}"), name);
+        let sha = self.git(&["-C", clone.to_str().unwrap(), "rev-parse", "HEAD"]);
+        self.repo
+            .run_git(&["fetch", "-q", clone.to_str().unwrap(), "HEAD"]);
+        (clone, sha)
+    }
+
+    /// A gate that, on its first run only, pushes the clone's HEAD to origin's
+    /// `branch`: another session landing work while wt's gates run. Returns the
+    /// gate command and the file counting its runs.
+    fn pusher_gate(&self, clone: &Path, branch: &str) -> (String, PathBuf) {
+        let counter = self.repo.home_path().join("gate-runs");
+        let script = self.repo.home_path().join("push-once.sh");
+        std::fs::write(
+            &script,
+            r#"set -e
+n=$(cat "$2" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$2"
+if [ "$n" -eq 1 ]; then git -C "$1" push -q origin "HEAD:refs/heads/$3"; fi
+"#,
+        )
+        .unwrap();
+        let gate = format!(
+            "sh '{}' '{}' '{}' '{branch}'",
+            script.display(),
+            clone.display(),
+            counter.display()
+        );
+        (gate, counter)
+    }
+
+    /// Every recorded `gh` call that posts a commit status.
+    fn status_posts(&self) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.contains(&"POST".to_string()))
+            .collect()
+    }
+
+    /// A `wt merge` that stopped because origin's `feature` holds `foreign`, a
+    /// commit local HEAD lacks: the error names it and says to pull, and nothing
+    /// was posted, merged, deleted or restacked.
+    fn assert_stopped_on_foreign(&self, out: &Output, foreign: &str, subject: &str) {
+        let err = stderr(out);
+        assert!(!out.status.success(), "must stop; stderr: {err}");
+        assert!(err.contains(&foreign[..7]), "names the short sha: {err}");
+        assert!(err.contains(subject), "names the subject: {err}");
+        assert!(err.contains("git pull"), "tells the user to pull: {err}");
+        assert!(
+            err.contains("Nothing was pushed, posted or merged"),
+            "{err}"
+        );
+        assert!(
+            self.status_posts().is_empty(),
+            "no status POST: {:?}",
+            self.calls()
+        );
+        assert!(
+            self.put_call().is_none(),
+            "no merge PUT: {:?}",
+            self.calls()
+        );
+        assert!(!self.has_delete(), "no DELETE: {:?}", self.calls());
+    }
+
+    fn origin_branch(&self, branch: &str) -> String {
+        self.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")])
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn posted_on(post: &[String], sha: &str) -> bool {
+    post.contains(&format!("repos/:owner/:repo/statuses/{sha}"))
+}
+
+#[rstest]
+fn a_commit_pushed_to_origin_during_gating_stops_before_any_status_or_merge(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    // Another session pushes commit X to origin/feature while the first gate runs.
+    let (clone, extra) = s.prepared_commit("extra", "feature", "x.txt");
+    let (gate, counter) = s.pusher_gate(&clone, "feature");
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    // The gate ran once and pushed X, so reconciliation (not the pre-gate check)
+    // is what saw it.
+    s.assert_stopped_on_foreign(&out, &extra, "extra");
+    assert_eq!(gate_runs(&counter), 1, "{}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        before,
+        "X not folded in"
+    );
+    assert_eq!(
+        s.origin_branch("feature"),
+        extra,
+        "origin keeps X untouched"
+    );
+}
+
+#[rstest]
+fn a_commit_pushed_to_origin_before_the_merge_stops_before_the_gates_run(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let (clone, extra) = s.prepared_commit("extra", "feature", "x.txt");
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+    let (gate, counter) = mover_gate(&s.repo, &write_mover(&s.repo), 0);
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_on_foreign(&out, &extra, "extra");
+    assert_eq!(gate_runs(&counter), 0, "no gate ran: {}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        before,
+        "X not folded in"
+    );
+    assert_eq!(s.origin_branch("feature"), extra);
+}
+
+#[rstest]
+fn diverged_origin_stops_before_the_gates_run_and_never_discards_the_commit(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    s.repo
+        .commit_in_worktree(&s.wt, "y.txt", "y", "local only Y");
+    let local = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let (clone, extra) = s.prepared_commit("extra", "feature", "x.txt");
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+    let (gate, counter) = mover_gate(&s.repo, &write_mover(&s.repo), 0);
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_on_foreign(&out, &extra, "extra");
+    assert_eq!(gate_runs(&counter), 0, "no gate ran: {}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        local,
+        "local untouched"
+    );
+    assert_eq!(s.origin_branch("feature"), extra, "X still on origin");
+    assert!(!s.origin_has("feature-v2"), "no restack branch was made");
+}
+
+#[rstest]
+fn an_equal_tree_empty_commit_on_origin_stops_like_any_other(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let clone = s.repo.home_path().join("prepared-empty");
+    let origin = s.repo.remote_path().expect("bare origin").to_path_buf();
+    s.repo.run_git(&[
+        "clone",
+        "-q",
+        origin.to_str().unwrap(),
+        clone.to_str().unwrap(),
+    ]);
+    s.repo
+        .run_git_in(&clone, &["config", "user.email", "t@example.com"]);
+    s.repo.run_git_in(&clone, &["config", "user.name", "t"]);
+    s.repo.run_git_in(
+        &clone,
+        &["checkout", "-q", "-b", "feature", "origin/feature"],
+    );
+    s.repo
+        .run_git_in(&clone, &["commit", "-q", "--allow-empty", "-m", "empty X"]);
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+    let extra = s.git(&["-C", clone.to_str().unwrap(), "rev-parse", "HEAD"]);
+    assert_eq!(
+        s.git(&["-C", clone.to_str().unwrap(), "rev-parse", "HEAD^{tree}"]),
+        s.git_in_wt(&["rev-parse", "HEAD^{tree}"]),
+        "X has the gated tree"
+    );
+    let (gate, counter) = mover_gate(&s.repo, &write_mover(&s.repo), 0);
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_on_foreign(&out, &extra, "empty X");
+    assert_eq!(gate_runs(&counter), 0, "no gate ran: {}", stderr(&out));
+    assert_eq!(s.git_in_wt(&["rev-parse", "HEAD"]), before);
+}
+
+#[rstest]
+fn a_diverging_push_during_gating_stops_and_never_restacks_over_it(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    s.repo
+        .commit_in_worktree(&s.wt, "b.txt", "b", "commit B unpushed");
+    let local = s.git_in_wt(&["rev-parse", "HEAD"]);
+    // Another session pushes X to origin/feature during the gate: origin and
+    // local diverge.
+    let (clone, extra) = s.prepared_commit("extra", "feature", "x.txt");
+    let (gate, counter) = s.pusher_gate(&clone, "feature");
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_on_foreign(&out, &extra, "extra");
+    assert_eq!(gate_runs(&counter), 1, "{}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        local,
+        "local untouched"
+    );
+    assert_eq!(s.origin_branch("feature"), extra, "X still on origin");
+    assert!(!s.origin_has("feature-v2"), "no restack branch was made");
+}
+
+#[rstest]
+fn a_commit_pushed_during_gating_stops_before_the_moved_target_is_merged_in(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    // During the first gate run main moves AND another session pushes X to
+    // origin/feature: merging main in would fold X into a head no gate saw.
+    let (main_clone, _moved) = s.prepared_commit("moved", "main", "moved.txt");
+    let (feature_clone, extra) = s.prepared_commit("extra", "feature", "x.txt");
+    let counter = s.repo.home_path().join("gate-runs");
+    let script = s.repo.home_path().join("push-both.sh");
+    std::fs::write(
+        &script,
+        r#"set -e
+n=$(cat "$3" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$3"
+if [ "$n" -eq 1 ]; then
+  git -C "$1" push -q origin HEAD:refs/heads/main
+  git -C "$2" push -q origin HEAD:refs/heads/feature
+fi
+"#,
+    )
+    .unwrap();
+    let gate = format!(
+        "sh '{}' '{}' '{}' '{}'",
+        script.display(),
+        main_clone.display(),
+        feature_clone.display(),
+        counter.display()
+    );
+    s.repo.write_test_config(&gated_config(&gate));
+    s.mock_gh(MockResponse::output(&"0".repeat(40)));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_on_foreign(&out, &extra, "extra");
+    assert_eq!(gate_runs(&counter), 1, "{}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        before,
+        "the moved target was not merged into the branch"
+    );
+}
+
+#[rstest]
+fn pushed_branch_gets_the_moved_target_merged_in_and_fast_forward_pushed(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    // main moves on origin while the first gate runs, after wt gated `before`.
+    let (clone, moved) = s.prepared_commit("moved", "main", "moved.txt");
+    let (gate, counter) = s.pusher_gate(&clone, "main");
+    s.repo.write_test_config(&gated_config(&gate));
+    let squash = s.squash_onto(&moved, &before);
+    s.mock_gh(MockResponse::output(&squash));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(gate_runs(&counter), 2, "gates re-ran: {}", stderr(&out));
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let parents = s.git_in_wt(&["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().skip(1).collect::<Vec<_>>(),
+        [before.as_str(), moved.as_str()],
+        "a merge commit of the old head and the moved target, not a rewrite"
+    );
+    assert_eq!(s.origin_branch("feature"), head, "origin/feature updated");
+    assert!(
+        stderr(&out).contains("FastForwardPushed"),
+        "pushed without force: {}",
+        stderr(&out)
+    );
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+    assert!(posted_on(&s.status_posts()[0], &head), "{:?}", s.calls());
+}
+
+#[rstest]
+fn merging_the_moved_target_into_a_pushed_branch_stops_cleanly_on_a_conflict(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    // main gains its own f.txt: an add/add conflict with the feature's f.txt.
+    let (clone, _moved) = s.prepared_commit("moved", "main", "f.txt");
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    s.mock_gh(MockResponse::exit(1));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("conflicts in f.txt"), "{err}");
+    assert!(err.contains("merge was aborted"), "{err}");
+    assert!(
+        err.contains("git merge origin/main"),
+        "how to resolve: {err}"
+    );
+    assert_eq!(
+        s.git_in_wt(&["status", "--porcelain"]),
+        "",
+        "worktree left clean, no merge in progress"
+    );
+    assert_eq!(s.git_in_wt(&["rev-parse", "HEAD"]), before);
+    assert_eq!(s.origin_branch("feature"), before, "nothing pushed");
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+}
+
+#[rstest]
+fn no_rebase_refuses_merging_the_moved_target_into_a_pushed_branch(repo: TestRepo) {
+    let s = github_scenario(repo, "", true);
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let (clone, _moved) = s.prepared_commit("moved", "main", "moved.txt");
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    s.mock_gh(MockResponse::exit(1));
+
+    let out = s.merge_gated(&["--no-rebase"]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("origin/main"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("not rebased"), "{}", stderr(&out));
+    assert_eq!(
+        s.git_in_wt(&["rev-parse", "HEAD"]),
+        before,
+        "branch untouched"
+    );
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+}
+
+#[rstest]
+fn base_check_sees_a_moved_target_when_the_fetch_refspec_omits_it(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    // `git fetch origin main` leaves origin/main stale unless the fetch refspec
+    // maps it; wt must still see the move.
+    s.repo.run_git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/feature:refs/remotes/origin/feature",
+    ]);
+    let stale = s.git(&["rev-parse", "origin/main"]);
+    let (clone, moved) = s.prepared_commit("moved", "main", "moved.txt");
+    s.repo
+        .run_git_in(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    assert_eq!(
+        s.git(&["rev-parse", "origin/main"]),
+        stale,
+        "setup: the local tracking ref is stale"
+    );
+    let feature = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let squash = s.squash_onto(&moved, &feature);
+    s.mock_gh(MockResponse::output(&squash));
+    s.repo.write_test_config(&gated_config(&format!(
+        "echo gate >> '{}'",
+        s.repo.home_path().join("gate-runs").display()
+    )));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    assert_ne!(head, feature, "the stale base was noticed and rebased onto");
+    assert_eq!(s.git_in_wt(&["merge-base", &moved, &head]), moved);
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+}
+
+const WT_STATUS_REQUIRED: &str = "gh: Repository rule violations found\n\nRequired status check \
+\"wt/pre-merge\" is expected.\n (HTTP 405)";
+
+#[rstest]
+fn ruleset_rejecting_the_posted_status_says_so(repo: TestRepo) {
+    let s = github_scenario(repo, &gated_config("true"), false);
+    s.mock_gh(MockResponse::exit(1).with_stderr(WT_STATUS_REQUIRED));
+
+    let out = s.merge_gated(&[]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(s.call_with("POST").is_some(), "wt did post the status");
+    assert!(err.contains("rejected the one wt posted"), "{err}");
+    assert!(err.contains("Any source"), "ruleset fix named: {err}");
+    assert!(!err.contains("gates were skipped"), "{err}");
+}
+
+#[rstest]
+fn ruleset_requiring_the_status_after_skipped_gates_says_they_were_skipped(repo: TestRepo) {
+    let s = github_scenario(repo, &gated_config("true"), false);
+    s.mock_gh(MockResponse::exit(1).with_stderr(WT_STATUS_REQUIRED));
+
+    let out = s.merge();
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(s.call_with("POST").is_none(), "no status was posted");
+    assert!(err.contains("gates were skipped"), "{err}");
+    assert!(!err.contains("rejected the one wt posted"), "{err}");
 }
