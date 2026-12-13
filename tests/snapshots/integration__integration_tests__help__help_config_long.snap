@@ -6,6 +6,7 @@ info:
     - config
     - "--help"
   env:
+    CLAUDE_AGENT_ID: ""
     CLICOLOR_FORCE: "1"
     COLUMNS: "500"
     GIT_EDITOR: ""
@@ -17,8 +18,10 @@ info:
     SHELL: ""
     TERM: alacritty
     WORKTRUNK_APPROVALS_PATH: /nonexistent/test/approvals.toml
+    WORKTRUNK_BIN: ""
     WORKTRUNK_CONFIG_PATH: /nonexistent/test/config.toml
     WORKTRUNK_SYSTEM_CONFIG_PATH: /etc/xdg/worktrunk/config.toml
+    WORKTRUNK_TEST_ASSUME_TTY: "1"
     WORKTRUNK_TEST_CLAUDE_INSTALLED: "0"
     WORKTRUNK_TEST_DELAYED_STREAM_MS: "-1"
     WORKTRUNK_TEST_EPOCH: "1735776000"
@@ -26,6 +29,7 @@ info:
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
     WORKTRUNK_TEST_SKIP_URL_HEALTH_CHECK: "1"
+    WT_HOOK_CONTEXT: ""
 ---
 success: true
 exit_code: 0
@@ -206,6 +210,10 @@ Shared by [2mwt step commit[0m, [2mwt step squash[0m, and [2mwt merge[0m.
 
 Most flags are on by default. Set to false to change default behavior.
 
+When [2morigin[0m is on github.com (HTTPS or SSH), [2mwt merge[0m publishes: it pushes the branch, opens or reuses a PR and has GitHub squash-merge it, bound to the head wt verified. The pre-merge gates run locally, then wt posts a [2mwt/pre-merge[0m commit status on the pushed commit so a ruleset can require it. No CI runner gates merges. Publishing needs an authenticated [2mgh[0m and fails before pushing without one. If [2morigin/<target>[0m has moved, wt brings it in (a merge commit when the branch is already on origin, a
+ rebase otherwise) and re-runs the gates (up to 3 times); wt never folds in commits someone else pushed to the branch: when [2morigin/<branch>[0m has a commit your branch lacks (before the gates, or any time before the status is posted), wt stops before posting or merging, lists those commits and asks you to [2mgit pull[0m and re-run. Between wt's last base check and the merge call the target can still move: enable "Require branches to be up to date before merging" on the ruleset to close that window. 
+[2mpush_to_origin = false[0m opts out and merges locally; [2mtrue[0m also publishes to a non-github.com origin.
+
 [107m [0m [2m[36m[merge][0m
 [107m [0m [2msquash = [0m[2m[33mtrue[0m[2m      [0m[2m# Squash commits into one (--no-squash to preserve history)[0m
 [107m [0m [2mcommit = [0m[2m[33mtrue[0m[2m      [0m[2m# Commit uncommitted changes first (--no-commit to skip)[0m
@@ -213,6 +221,7 @@ Most flags are on by default. Set to false to change default behavior.
 [107m [0m [2mremove = [0m[2m[33mtrue[0m[2m      [0m[2m# Remove worktree after merge (--no-remove to keep)[0m
 [107m [0m [2mverify = [0m[2m[33mtrue[0m[2m      [0m[2m# Run project hooks (--no-hooks to skip)[0m
 [107m [0m [2mff = [0m[2m[33mtrue[0m[2m          [0m[2m# Fast-forward merge (--no-ff to create a merge commit instead)[0m
+[107m [0m [2mpush_to_origin = [0m[2m[33mtrue[0m[2m   [0m[2m# Publish through GitHub; default: true if origin is on github.com[0m
 
 [32mSwitch[0m
 

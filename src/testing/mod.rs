@@ -375,9 +375,8 @@ pub fn configure_cli_command(cmd: &mut Command) {
     // Remove $SHELL to avoid platform-dependent diagnostic output (macOS has /bin/zsh,
     // Linux has /bin/bash). Tests that need SHELL should set it explicitly.
     cmd.env_remove("SHELL");
-    // Scrub agent-context markers so subprocesses don't inherit defaults like
-    // `push_to_origin = true` when the test suite is invoked from inside
-    // `wt merge` or a Claude Code session.
+    // Scrub agent-context markers so subprocesses behave the same when the test
+    // suite is invoked from inside `wt merge` or a Claude Code session.
     for var in crate::shell_exec::AGENT_CONTEXT_ENV_VARS {
         cmd.env_remove(var);
     }

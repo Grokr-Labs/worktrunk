@@ -1,33 +1,24 @@
 //! Remote-aware push for `wt merge`.
 //!
-//! Normal `git push` assumes the remote is either absent or a fast-forwardable
-//! subset of the local branch. In agent-only workflows that assumption
-//! frequently fails: feature branches are pushed to origin with intermediate
-//! commits for CI visibility, PR reviews, and multi-session handoffs, and
-//! then `wt merge` locally squashes them. The result is a non-fast-forward
-//! push which plain `git push` cannot resolve without `--force`, and
-//! force-push is disallowed by convention in governed repos.
-//!
-//! This module models the four possible remote-state outcomes and dispatches
-//! to a configured reconciliation strategy. See
-//! [`worktrunk::config::RemoteDivergenceStrategy`]
-//! for the user-facing explanation.
+//! Publishing pushes the feature branch to origin, opens or reuses a PR and has
+//! GitHub squash-merge it bound to the head wt gated. The branch on origin must
+//! never hold a commit the local branch lacks: wt does not fold in commits
+//! someone else pushed (it would be vouching for content no gate saw), so
+//! [`ensure_no_foreign_commits`] stops the merge and tells the user to pull.
 //!
 //! ## Module placement
 //!
 //! Lives next to `push.rs` because it is the policy layer around the actual
-//! `git push` — a push that knows about GitHub PRs and can fall back to
-//! server-side squash or branch restacking instead of force-pushing.
+//! `git push` — a push that knows about GitHub PRs and server-side squash
+//! instead of force-pushing.
 
 use anyhow::{Context, anyhow};
-use worktrunk::config::RemoteDivergenceStrategy;
 use worktrunk::git::Repository;
 use worktrunk::shell_exec::Cmd;
 
 /// Snapshot of how local HEAD relates to `origin/<branch>`.
 ///
-/// Produced once per reconciliation run by [`classify_remote_state`]; dispatch
-/// is a pure match on the variant.
+/// Produced once per reconciliation run by [`classify_remote_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteState {
     /// `origin/<branch>` does not exist. First push; no reconciliation needed.
@@ -41,13 +32,13 @@ pub enum RemoteState {
     /// no rebase, no server-side squash of stale content.
     LocalAhead,
 
-    /// Local and remote have genuinely diverged: remote has `behind > 0` commits
-    /// not in local AND local has `ahead > 0` commits not in remote. This is the
-    /// collision that needs reconciliation (rebase / restack / remote-squash).
-    Diverges { behind: u32, ahead: u32 },
+    /// Local and remote have each got commits the other lacks. The remote's
+    /// extra commits are foreign: `wt merge` stops (see
+    /// [`ensure_no_foreign_commits`]).
+    Diverges,
 
     /// Remote is strictly ahead of local (someone pushed while we were
-    /// working). Reconcile by rebasing local onto remote, then retry.
+    /// working). The remote's extra commits are foreign: `wt merge` stops.
     Ahead,
 }
 
@@ -56,17 +47,12 @@ pub enum RemoteState {
 /// Fetches `origin/<branch>` first so the tracking ref is fresh. Returns
 /// [`RemoteState::Absent`] if the remote branch does not exist.
 pub fn classify_remote_state(repo: &Repository, branch: &str) -> anyhow::Result<RemoteState> {
-    // ls-remote answers "does origin have this branch?" without touching local refs.
-    let ls_remote = repo
-        .run_command(&["ls-remote", "--heads", "origin", branch])
-        .context("failed to query origin for branch state")?;
-    if ls_remote.trim().is_empty() {
+    if !origin_has_branch(repo, branch)? {
         return Ok(RemoteState::Absent);
     }
 
     // Fetch so origin/<branch> is current before comparing.
-    repo.run_command(&["fetch", "origin", branch])
-        .context("failed to fetch origin/<branch>")?;
+    fetch_origin_branch(repo, branch).context("failed to fetch origin/<branch>")?;
 
     let local_head = repo.run_command(&["rev-parse", "HEAD"])?.trim().to_string();
     let remote_ref = format!("origin/{branch}");
@@ -89,8 +75,40 @@ pub fn classify_remote_state(repo: &Repository, branch: &str) -> anyhow::Result<
         // Clean fast-forward: every remote commit is in local history.
         Ok(RemoteState::LocalAhead)
     } else {
-        Ok(RemoteState::Diverges { behind, ahead })
+        Ok(RemoteState::Diverges)
     }
+}
+
+/// Whether `origin` has the branch `refs/heads/<branch>`.
+///
+/// Asks origin directly (`ls-remote`), touching no local refs. The full ref name
+/// is queried because `ls-remote` tail-matches short patterns: `feature` would
+/// also match `old/feature`.
+pub fn origin_has_branch(repo: &Repository, branch: &str) -> anyhow::Result<bool> {
+    let ls_remote = repo
+        .run_command(&[
+            "ls-remote",
+            "--heads",
+            "origin",
+            &format!("refs/heads/{branch}"),
+        ])
+        .context("failed to query origin for branch state")?;
+    Ok(!ls_remote.trim().is_empty())
+}
+
+/// Fetch `branch` from origin into `refs/remotes/origin/<branch>`.
+///
+/// The destination is spelled out because `git fetch origin <branch>` only
+/// updates the tracking ref when `remote.origin.fetch` happens to match it; with a
+/// narrowed fetch refspec it would leave `origin/<branch>` stale while reporting
+/// success, and every comparison against it would read old data.
+pub fn fetch_origin_branch(repo: &Repository, branch: &str) -> anyhow::Result<()> {
+    repo.run_command(&[
+        "fetch",
+        "origin",
+        &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+    ])
+    .map(|_| ())
 }
 
 fn count_commits(repo: &Repository, range: &str) -> anyhow::Result<u32> {
@@ -98,6 +116,32 @@ fn count_commits(repo: &Repository, range: &str) -> anyhow::Result<u32> {
     out.trim()
         .parse::<u32>()
         .with_context(|| format!("failed to parse commit count for range {range}"))
+}
+
+/// The head the pre-merge gates passed on.
+///
+/// Recorded by `wt merge` the moment the gates pass. The `wt/pre-merge` status
+/// is only ever posted on a commit whose tree equals [`GatedHead::tree`]: a
+/// status on a tree the gates never ran on is a false green.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedHead {
+    /// Commit HEAD pointed at when the gates passed.
+    pub commit: String,
+    /// Tree of [`GatedHead::commit`].
+    pub tree: String,
+    /// How many gate commands ran.
+    pub gates: usize,
+}
+
+impl GatedHead {
+    /// Record the current HEAD as the head `gates` gate command(s) passed on.
+    pub fn at_head(repo: &Repository, gates: usize) -> anyhow::Result<Self> {
+        Ok(Self {
+            commit: head_sha(repo)?,
+            tree: rev_parse(repo, "HEAD^{tree}")?,
+            gates,
+        })
+    }
 }
 
 /// Outcome of [`reconcile_and_push`] for the caller to log / report.
@@ -117,22 +161,6 @@ pub enum ReconcileOutcome {
     /// Local was strictly ahead; fast-forward pushed it, ran GitHub squash-merge.
     FastForwardPushed { pr_number: u32 },
 
-    /// Remote was ahead; rebased local onto remote, pushed, ran GitHub
-    /// squash-merge.
-    RebasedAndPushed { pr_number: u32 },
-
-    /// Diverged remote + `RemoteSquash` strategy: delegated collapse to
-    /// GitHub via the REST merge endpoint (no local checkout of target).
-    RemoteSquashed { pr_number: u32 },
-
-    /// Diverged remote + `Restack` strategy: created `<branch>-vN`, closed the
-    /// old PR as superseded, opened a new PR, squash-merged the new PR.
-    Restacked {
-        new_branch: String,
-        closed_pr: Option<u32>,
-        new_pr: u32,
-    },
-
     /// `[merge].draft = true`: pushed and opened a draft PR, but skipped the
     /// auto-merge step because GitHub's merge API rejects drafts (HTTP 405).
     /// The operator marks the PR ready-for-review and re-runs `wt merge` to
@@ -140,101 +168,172 @@ pub enum ReconcileOutcome {
     OpenedDraftPr { pr_number: u32 },
 }
 
-/// Reconcile `origin/<branch>` with local HEAD and push.
+/// Commits reachable from `origin/<branch>` but not from HEAD (short sha, subject).
+///
+/// Reads the tracking ref as it stands; callers fetch first.
+fn foreign_commits(repo: &Repository, branch: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let out = repo
+        .run_command(&["log", "--format=%h %s", &format!("HEAD..origin/{branch}")])
+        .context("failed to list commits on origin that local HEAD lacks")?;
+    Ok(out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.split_once(' ') {
+            Some((sha, subject)) => (sha.to_string(), subject.to_string()),
+            None => (l.to_string(), String::new()),
+        })
+        .collect())
+}
+
+/// What wt had already done when it stopped on foreign commits, so the stop
+/// message states what actually happened.
+#[derive(Debug, Clone, Copy)]
+enum StopPoint {
+    /// Stopped before pushing: nothing reached origin.
+    BeforePush,
+    /// Stopped inside `land_pr`: the branch was pushed and PR `pr_number` is open.
+    AfterPush { pr_number: u32 },
+}
+
+impl StopPoint {
+    fn what_happened(self) -> String {
+        match self {
+            StopPoint::BeforePush => "Nothing was pushed, posted or merged.".to_string(),
+            StopPoint::AfterPush { pr_number } => format!(
+                "The branch was pushed (PR #{pr_number} is open) but no status was posted \
+and nothing was merged."
+            ),
+        }
+    }
+}
+
+/// Stop unless local HEAD contains every commit on `origin/<branch>`.
+///
+/// wt never folds in commits someone else pushed to the branch: the gates ran on
+/// local HEAD, so anything else on origin is content no gate saw. No rebase onto
+/// it, no merge of it, no discarding it — the merge stops, names the commits and
+/// tells the user to pull and re-run. An equal-tree commit is no exception.
+///
+/// Fetches `origin/<branch>` first, so the answer is current. A branch absent
+/// from origin has nothing foreign. For callers that have not pushed yet.
+pub fn ensure_no_foreign_commits(repo: &Repository, branch: &str) -> anyhow::Result<()> {
+    ensure_no_foreign_commits_at(repo, branch, StopPoint::BeforePush)
+}
+
+fn ensure_no_foreign_commits_at(
+    repo: &Repository,
+    branch: &str,
+    stop: StopPoint,
+) -> anyhow::Result<()> {
+    if !origin_has_branch(repo, branch)? {
+        return Ok(());
+    }
+    fetch_origin_branch(repo, branch).context("failed to fetch origin/<branch>")?;
+    let foreign = foreign_commits(repo, branch)?;
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    Err(foreign_commits_error(repo, branch, &foreign, stop)?)
+}
+
+/// Maximum number of foreign commits listed in the stop message.
+const MAX_LISTED_COMMITS: usize = 20;
+
+/// The stop error: a one-line header with the commit listing and remedy as its
+/// cause, which `wt` prints in a gutter under the header.
+///
+/// The pull command depends on the shape: with origin strictly ahead,
+/// `git pull --ff-only` works; once local has commits origin lacks, a plain
+/// `git pull` exits 128 on default git config, so it suggests `--rebase`. The
+/// remote and branch are named so the command works without an upstream.
+fn foreign_commits_error(
+    repo: &Repository,
+    branch: &str,
+    foreign: &[(String, String)],
+    stop: StopPoint,
+) -> anyhow::Result<anyhow::Error> {
+    let mut listed = String::new();
+    for (sha, subject) in foreign.iter().take(MAX_LISTED_COMMITS) {
+        listed.push_str(&format!("{sha} {subject}\n"));
+    }
+    if foreign.len() > MAX_LISTED_COMMITS {
+        listed.push_str(&format!("(+{} more)\n", foreign.len() - MAX_LISTED_COMMITS));
+    }
+    let local_only = count_commits(repo, &format!("origin/{branch}..HEAD"))?;
+    let pull = if local_only == 0 {
+        format!("`git pull --ff-only origin {branch}`")
+    } else {
+        format!("`git pull --rebase origin {branch}`")
+    };
+    let happened = stop.what_happened();
+    Ok(anyhow!(
+        "{listed}wt does not fold in commits someone else pushed. {happened} Run {pull} in this \
+worktree to bring them in, then re-run `wt merge`, which gates the result again."
+    )
+    .context(format!(
+        "origin/{branch} has {} commit(s) that this branch does not",
+        foreign.len()
+    )))
+}
+
+/// Push the feature branch to origin and have GitHub squash-merge it.
 ///
 /// * `repo` — the repository to operate on.
 /// * `branch` — the feature branch being merged (local current branch).
-/// * `target_branch` — the merge target (usually `main`); needed to open a
-///   replacement PR when restacking.
-/// * `strategy` — what to do when the remote has diverged.
-/// * `auto_open_pr_if_missing` — whether to auto-create a PR when the
-///   remote-squash path needs one that doesn't exist.
+/// * `target_branch` — the merge target (usually `main`).
+/// * `auto_open_pr_if_missing` — whether to auto-create a PR when none exists.
 /// * `draft` — when `true` AND we auto-create the PR, open it as a draft and
 ///   skip the squash-merge step (GitHub rejects merges of drafts with HTTP 405).
 ///   Returns [`ReconcileOutcome::OpenedDraftPr`] so the caller can prompt the
 ///   operator to mark the PR ready and re-invoke `wt merge`.
+/// * `gated` — the head the pre-merge gates passed on. `Some` posts the
+///   `wt/pre-merge` commit status before the squash-merge, and only on a commit
+///   whose tree equals the gated tree. `None` (gates skipped or declined) posts
+///   nothing.
+///
+/// Errors, before pushing anything, when `origin/<branch>` holds a commit local
+/// HEAD lacks ([`ensure_no_foreign_commits`]).
 pub fn reconcile_and_push(
     repo: &Repository,
     branch: &str,
     target_branch: &str,
-    strategy: RemoteDivergenceStrategy,
     auto_open_pr_if_missing: bool,
     draft: bool,
     squash_message: Option<&str>,
+    gated: Option<&GatedHead>,
 ) -> anyhow::Result<ReconcileOutcome> {
-    let state = classify_remote_state(repo, branch)?;
-
-    // Handle the diverged paths up front — Restack and Abort don't share the
-    // Absent/InSync/LocalAhead/Ahead terminal (they take their own code path).
-    if let RemoteState::Diverges { .. } = state {
-        match strategy {
-            RemoteDivergenceStrategy::Restack => {
-                return do_restack(repo, branch, target_branch, auto_open_pr_if_missing, draft);
-            }
-            RemoteDivergenceStrategy::Abort => {
-                return Err(anyhow!(abort_message(branch, target_branch)));
-            }
-            RemoteDivergenceStrategy::RemoteSquash => {
-                // The diverged-but-pushable content IS the open PR's diff, but
-                // only when the remote head carries the content wt gated
-                // locally. Otherwise the server-side squash would silently
-                // drop the unpushed local commits (BRW-3ECXCH).
-                if !remote_tree_matches_local(repo, branch)? {
-                    let missing = missing_local_commits(repo, branch)?;
-                    let behind = match state {
-                        RemoteState::Diverges { behind, .. } => behind,
-                        _ => 0,
-                    };
-                    return Err(anyhow!(diverged_content_message(
-                        branch,
-                        target_branch,
-                        &missing,
-                        behind
-                    )));
-                }
-                // Equal trees are not enough: GitHub squashes the remote head
-                // onto the CURRENT target, and a head based on an older target
-                // yields a different tree than the one wt gated. Refuse before
-                // the irreversible merge rather than fail verification after it.
-                ensure_github_squash_matches_gated(repo, branch, target_branch)?;
-                // Skip push — gh squashes the PR's existing commits
-                // server-side. A local squash would be force-push territory.
-            }
-        }
-    }
-
-    // Push the feature branch so the PR references all local commits. The
-    // RemoteSquash-on-diverged case is the exception handled above.
-    match &state {
+    // The tracking ref was just fetched by the classification.
+    let outcome_of: fn(u32) -> ReconcileOutcome = match classify_remote_state(repo, branch)? {
         RemoteState::Absent => {
             repo.run_command(&["push", "-u", "origin", branch])
                 .context("initial push to origin failed")?;
+            |pr_number| ReconcileOutcome::FirstPush { pr_number }
         }
-        RemoteState::InSync => { /* remote already matches local */ }
+        RemoteState::InSync => |pr_number| ReconcileOutcome::AlreadyPushed { pr_number },
         RemoteState::LocalAhead => {
             // Clean fast-forward — push the extra local commits onto the PR branch.
             repo.run_command(&["push", "origin", branch])
                 .context("fast-forward push to origin failed")?;
+            |pr_number| ReconcileOutcome::FastForwardPushed { pr_number }
         }
-        RemoteState::Ahead => {
-            repo.run_command(&["rebase", &format!("origin/{branch}")])
-                .context("rebase onto origin/<branch> failed")?;
-            repo.run_command(&["push", "origin", branch])
-                .context("push after rebase failed")?;
+        RemoteState::Ahead | RemoteState::Diverges => {
+            // Both mean origin holds commits HEAD lacks, so the list is non-empty.
+            let foreign = foreign_commits(repo, branch)?;
+            return Err(foreign_commits_error(
+                repo,
+                branch,
+                &foreign,
+                StopPoint::BeforePush,
+            )?);
         }
-        RemoteState::Diverges { .. } => { /* RemoteSquash: gh owns the collapse */ }
-    }
-
-    // The head sha the GitHub merge is bound to. On the Diverges+RemoteSquash
-    // path local HEAD was never pushed, so the verified head is the remote's
-    // (equal-tree) head; on every other path HEAD is what origin now holds.
-    let gated_head = head_sha(repo)?;
-    let expected_head = match state {
-        RemoteState::Diverges { .. } => rev_parse(repo, &format!("origin/{branch}"))?,
-        _ => gated_head.clone(),
     };
 
-    // Single terminal step shared by every "push-then-merge" outcome.
+    // HEAD is what origin now holds, and what the gates (if any) ran on.
+    let head = match gated {
+        Some(gated) => gated.commit.clone(),
+        None => head_sha(repo)?,
+    };
+
     match finalize_via_github(
         repo,
         &FinalizeRequest {
@@ -243,17 +342,11 @@ pub fn reconcile_and_push(
             auto_open_pr_if_missing,
             draft,
             squash_message,
-            expected_head: &expected_head,
-            gated_head: &gated_head,
+            head: &head,
+            gated,
         },
     )? {
-        FinalizeOutcome::Merged(pr_number) => Ok(match state {
-            RemoteState::Absent => ReconcileOutcome::FirstPush { pr_number },
-            RemoteState::InSync => ReconcileOutcome::AlreadyPushed { pr_number },
-            RemoteState::LocalAhead => ReconcileOutcome::FastForwardPushed { pr_number },
-            RemoteState::Ahead => ReconcileOutcome::RebasedAndPushed { pr_number },
-            RemoteState::Diverges { .. } => ReconcileOutcome::RemoteSquashed { pr_number },
-        }),
+        FinalizeOutcome::Merged(pr_number) => Ok(outcome_of(pr_number)),
         FinalizeOutcome::OpenedDraft(pr_number) => {
             Ok(ReconcileOutcome::OpenedDraftPr { pr_number })
         }
@@ -277,17 +370,17 @@ struct FinalizeRequest<'a> {
     auto_open_pr_if_missing: bool,
     draft: bool,
     squash_message: Option<&'a str>,
-    /// Remote head sha wt verified; the GitHub merge is bound to it.
-    expected_head: &'a str,
-    /// Local HEAD sha wt gated; the merged change must contain exactly its content.
-    gated_head: &'a str,
+    /// Head sha on origin that wt gated; the GitHub merge is bound to it and the
+    /// merged change must contain exactly its content.
+    head: &'a str,
+    /// The gated head; `Some` posts the `wt/pre-merge` status, `None` posts none.
+    gated: Option<&'a GatedHead>,
 }
 
 /// Open (or find) a PR for `branch` targeting `target_branch`, squash-merge it
-/// via GitHub bound to `expected_head`, fetch the new `target_branch` tip,
-/// verify the squash commit carries the gated content, delete the remote
-/// feature branch, then advance the local target. Shared terminal for every
-/// "the feature is now on origin, land it" outcome.
+/// via GitHub bound to `head`, fetch the new `target_branch` tip, verify the
+/// squash commit carries the gated content, delete the remote feature branch,
+/// then advance the local target.
 ///
 /// When `draft` is true AND we auto-create the PR, the PR is opened as a draft
 /// and the merge step is skipped — GitHub's merge API refuses drafts with
@@ -327,10 +420,9 @@ and `auto_open_pr_if_missing` is disabled. Either open one manually \
             pr_number,
             branch,
             target_branch,
-            expected_head: req.expected_head,
-            gated_head: req.gated_head,
+            head: req.head,
             squash_message: req.squash_message,
-            merge_failure: "squash-merge via GitHub REST API failed",
+            gated: req.gated,
         },
     )?;
     Ok(FinalizeOutcome::Merged(pr_number))
@@ -341,33 +433,52 @@ struct LandRequest<'a> {
     pr_number: u32,
     branch: &'a str,
     target_branch: &'a str,
-    expected_head: &'a str,
-    gated_head: &'a str,
+    /// Head sha wt gated; the merge is bound to it and the merged change must
+    /// contain exactly its content.
+    head: &'a str,
     squash_message: Option<&'a str>,
-    /// Context attached to a failed merge PUT.
-    merge_failure: &'static str,
+    /// The gated head; `Some` posts the `wt/pre-merge` status, `None` posts none.
+    gated: Option<&'a GatedHead>,
 }
 
-/// Squash-merge a PR bound to `expected_head`, then verify before cleaning up.
+/// Squash-merge a PR bound to `req.head`, then verify before cleaning up.
 ///
-/// Order matters: PUT, fetch the target, verify the squash commit against
-/// `gated_head`, delete the remote branch, advance the local target. On a failed
-/// verification wt does not delete the remote branch (GitHub may already have,
-/// if the repository auto-deletes head branches), and the caller's `?` keeps the
-/// local worktree and branch.
+/// Order matters: stop if origin's branch gained a commit HEAD lacks since the
+/// push (nothing foreign is vouched for or merged), post the `wt/pre-merge`
+/// status on `head` (so a ruleset requiring it admits the merge; refused unless
+/// its tree is the gated tree), PUT, fetch the target, verify the squash commit
+/// against `head`, delete the remote branch, advance the local target. On a
+/// failed verification wt does not delete the remote branch (GitHub may already
+/// have, if the repository auto-deletes head branches), and the caller's `?`
+/// keeps the local worktree and branch.
 fn land_pr(repo: &Repository, req: &LandRequest<'_>) -> anyhow::Result<()> {
-    let squash_sha =
-        squash_merge_pr_via_api(repo, req.pr_number, req.expected_head, req.squash_message)
-            .context(req.merge_failure)?;
+    ensure_no_foreign_commits_at(
+        repo,
+        req.branch,
+        StopPoint::AfterPush {
+            pr_number: req.pr_number,
+        },
+    )?;
+    if let Some(gated) = req.gated {
+        ensure_tree_is_gated(repo, req.head, gated)?;
+        post_premerge_status(repo, req.head, gated.gates)?;
+    }
+    let squash_sha = squash_merge_pr_via_api(
+        repo,
+        req.pr_number,
+        req.head,
+        req.squash_message,
+        req.gated.is_some(),
+    )
+    .context("squash-merge via GitHub REST API failed")?;
 
-    repo.run_command(&["fetch", "origin", req.target_branch])
-        .with_context(|| {
-            format!(
-                "PR #{} merged as {squash_sha} but fetching origin/{} to verify it failed",
-                req.pr_number, req.target_branch
-            )
-        })?;
-    verify_squash_commit(repo, &squash_sha, req.gated_head).with_context(|| {
+    fetch_origin_branch(repo, req.target_branch).with_context(|| {
+        format!(
+            "PR #{} merged as {squash_sha} but fetching origin/{} to verify it failed",
+            req.pr_number, req.target_branch
+        )
+    })?;
+    verify_squash_commit(repo, &squash_sha, req.head).with_context(|| {
         format!(
             "PR #{} was squash-merged but the merge failed verification; wt did not delete the \
 remote branch '{}' (GitHub may have, if auto-delete is on) and did not remove the local worktree",
@@ -393,7 +504,7 @@ remote branch '{}' (GitHub may have, if auto-delete is on) and did not remove th
 /// discarding them. The fallback `update-ref` runs only when no worktree holds
 /// the branch (rare; bare repos with no default-branch worktree).
 fn advance_target_branch(repo: &Repository, target_branch: &str) -> anyhow::Result<()> {
-    repo.run_command(&["fetch", "origin", target_branch])?;
+    fetch_origin_branch(repo, target_branch)?;
     let new_ref = format!("refs/remotes/origin/{target_branch}");
 
     if let Some(target_path) = repo.worktree_for_branch(target_branch)? {
@@ -429,12 +540,15 @@ fn advance_target_branch(repo: &Repository, target_branch: &str) -> anyhow::Resu
 /// The merge is bound to `expected_head`: GitHub refuses with HTTP 409 when the
 /// PR head is no longer that sha, so a push race cannot merge other content.
 ///
+/// `status_posted` tells a ruleset refusal whether wt posted `wt/pre-merge` first.
+///
 /// `gh api` substitutes `:owner` / `:repo` from the repo's primary remote.
 fn squash_merge_pr_via_api(
     repo: &Repository,
     pr_number: u32,
     expected_head: &str,
     squash_message: Option<&str>,
+    status_posted: bool,
 ) -> anyhow::Result<String> {
     let args = squash_merge_api_args(pr_number, expected_head, squash_message);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -446,6 +560,12 @@ fn squash_merge_pr_via_api(
                     "PR #{pr_number} head moved since wt verified {expected_head}; \
 nothing was merged. Re-run `wt merge`"
                 )));
+            }
+            if let Some(refusal) = e
+                .downcast_ref::<GhError>()
+                .and_then(|g| classify_ruleset_refusal(&g.stderr, status_posted))
+            {
+                return Err(e.context(refusal));
             }
             return Err(e.context("squash-merge PUT returned non-success"));
         }
@@ -585,95 +705,6 @@ fn branch_ref_api_path(branch: &str) -> String {
     format!("repos/:owner/:repo/git/refs/heads/{branch}")
 }
 
-/// Canonical pwm-os recovery pattern: create a fresh `<branch>-vN` from the
-/// local squash, push it, close the old PR as superseded, open a new PR, and
-/// finalize the cycle by squash-merging the new PR. The `_auto_open_pr_if_missing`
-/// argument is accepted for signature parity with the terminal step; restack
-/// always opens its replacement PR explicitly.
-///
-/// When `draft` is true the replacement PR is opened as a draft and the merge
-/// step is skipped (drafts return HTTP 405 from the merge API, BRW-MAM60H);
-/// returns [`ReconcileOutcome::OpenedDraftPr`] so the caller stops cleanly.
-fn do_restack(
-    repo: &Repository,
-    branch: &str,
-    target_branch: &str,
-    _auto_open_pr_if_missing: bool,
-    draft: bool,
-) -> anyhow::Result<ReconcileOutcome> {
-    let new_branch = next_vn_name(repo, branch)?;
-
-    repo.run_command(&["branch", &new_branch, "HEAD"])
-        .context("failed to create -vN branch")?;
-    repo.run_command(&["push", "-u", "origin", &new_branch])
-        .context("failed to push -vN branch")?;
-
-    let closed_pr = find_open_pr(repo, branch)?;
-    if let Some(old) = closed_pr {
-        let comment = format!(
-            "Superseded by replacement branch after wt merge local-squash / remote-history \
-collision. Tree unchanged; recreated on `{new_branch}` with a single squash commit."
-        );
-        gh(
-            repo,
-            &["pr", "close", &old.to_string(), "--comment", &comment],
-        )
-        .context("failed to close superseded PR")?;
-    }
-
-    let title = commit_subject(repo, "HEAD")?;
-    let body = supersession_body(branch, closed_pr);
-    let mut create_args = vec!["pr", "create"];
-    if draft {
-        create_args.push("--draft");
-    }
-    create_args.extend_from_slice(&[
-        "--base",
-        target_branch,
-        "--head",
-        &new_branch,
-        "--title",
-        &title,
-        "--body",
-        &body,
-    ]);
-    let pr_url = gh(repo, &create_args).context("failed to create replacement PR")?;
-
-    let new_pr = parse_pr_number_from_url(&pr_url)
-        .with_context(|| format!("failed to parse PR number from gh output: {pr_url:?}"))?;
-
-    if draft {
-        // Drafts can't be merged via the API. Stop cleanly; operator marks the
-        // replacement PR ready and re-runs `wt merge`. Supersession comment on
-        // the closed PR is the audit trail for the restack itself.
-        return Ok(ReconcileOutcome::OpenedDraftPr { pr_number: new_pr });
-    }
-
-    // Squash-merge the replacement PR and fetch the new target so `wt merge`
-    // completes the full cycle rather than leaving a PR open for human
-    // attention. Uses the REST API to avoid the local-checkout-of-target
-    // failure `gh pr merge` hits in multi-worktree setups.
-    let head = head_sha(repo)?;
-    land_pr(
-        repo,
-        &LandRequest {
-            pr_number: new_pr,
-            branch: &new_branch,
-            target_branch,
-            expected_head: &head,
-            gated_head: &head,
-            squash_message: None,
-            merge_failure: "failed to squash-merge replacement PR",
-        },
-    )?;
-
-    Ok(ReconcileOutcome::Restacked {
-        new_branch,
-        closed_pr,
-        new_pr,
-    })
-}
-
 /// Tree of the clean three-way merge of `theirs` into `ours`.
 fn merge_tree(repo: &Repository, ours: &str, theirs: &str) -> anyhow::Result<String> {
     Ok(repo
@@ -685,77 +716,6 @@ fn merge_tree(repo: &Repository, ours: &str, theirs: &str) -> anyhow::Result<Str
         .to_string())
 }
 
-/// Refuse unless GitHub's squash of `origin/<branch>` would produce the tree wt
-/// gated, so an irreversible merge never outruns verification.
-///
-/// GitHub squashes the PR head onto the CURRENT `origin/<target>`:
-/// `merge-tree(origin/<target>, origin/<branch>)`. wt gated
-/// `merge-tree(origin/<target>, HEAD)`. They differ when the remote head has
-/// the gated tree but is based on an older target than HEAD (a local squash made
-/// after the target advanced): the server-side squash would revert the target's
-/// newer changes and verification would fail every time, after the merge.
-fn ensure_github_squash_matches_gated(
-    repo: &Repository,
-    branch: &str,
-    target_branch: &str,
-) -> anyhow::Result<()> {
-    repo.run_command(&["fetch", "origin", target_branch])
-        .with_context(|| format!("failed to fetch origin/{target_branch}"))?;
-    let target_ref = format!("origin/{target_branch}");
-    let remote_ref = format!("origin/{branch}");
-    let predicted = |theirs: &str| {
-        merge_tree(repo, &target_ref, theirs).map_err(|e| {
-            anyhow!(unpredictable_squash_message(
-                branch,
-                target_branch,
-                theirs,
-                &format!("{e:#}")
-            ))
-        })
-    };
-    let github = predicted(&remote_ref)?;
-    let gated = predicted("HEAD")?;
-    if github == gated {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "refusing to squash-merge: GitHub would squash {remote_ref} onto the current \
-{target_ref} into tree {github}, not the tree {gated} wt gated from local HEAD. {remote_ref} is \
-based on an older {target_branch}, so the merge would not land the gated content.\n\
-Nothing was pushed or merged. {}",
-        restack_recovery(branch, target_branch)
-    ))
-}
-
-fn unpredictable_squash_message(
-    branch: &str,
-    target_branch: &str,
-    theirs: &str,
-    reason: &str,
-) -> String {
-    format!(
-        "refusing to squash-merge: cannot predict GitHub's squash of {theirs} onto \
-origin/{target_branch} ({reason}). Nothing was pushed or merged. {}",
-        restack_recovery(branch, target_branch)
-    )
-}
-
-/// Recovery steps shared by every remote-squash refusal.
-fn restack_recovery(branch: &str, target_branch: &str) -> String {
-    format!(
-        "To land the local content:\n\
-  set `[merge] on_diverged_remote = \"restack\"` (wt creates {branch}-vN from HEAD, pushes it and \
-merges a replacement PR), or by hand:\n\
-  git branch {branch}-v2 HEAD\n\
-  git push -u origin {branch}-v2\n\
-  gh pr close <old-pr-number> --comment 'Superseded by {branch}-v2'\n\
-  gh pr create --base {target_branch} --head {branch}-v2 --title ... --body ..."
-    )
-}
-
-/// Maximum number of unpushed commits listed in the refusal message.
-const MAX_LISTED_COMMITS: usize = 20;
-
 fn rev_parse(repo: &Repository, rev: &str) -> anyhow::Result<String> {
     Ok(repo
         .run_command(&["rev-parse", "--verify", rev])
@@ -766,74 +726,6 @@ fn rev_parse(repo: &Repository, rev: &str) -> anyhow::Result<String> {
 
 fn head_sha(repo: &Repository) -> anyhow::Result<String> {
     rev_parse(repo, "HEAD")
-}
-
-/// Whether `origin/<branch>` carries the same tree as local HEAD.
-///
-/// The only safe reason to squash-merge a diverged remote head: a local
-/// squash/rebase of the same content (BRW-3ECXCH).
-fn remote_tree_matches_local(repo: &Repository, branch: &str) -> anyhow::Result<bool> {
-    let local = rev_parse(repo, "HEAD^{tree}")?;
-    let remote = rev_parse(repo, &format!("origin/{branch}^{{tree}}"))?;
-    Ok(local == remote)
-}
-
-/// Local commits (short sha, subject) reachable from HEAD but not `origin/<branch>`.
-fn missing_local_commits(repo: &Repository, branch: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let out = repo
-        .run_command(&["log", "--format=%h %s", &format!("origin/{branch}..HEAD")])
-        .context("failed to list local commits missing from origin")?;
-    Ok(out
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| match l.split_once(' ') {
-            Some((sha, subject)) => (sha.to_string(), subject.to_string()),
-            None => (l.to_string(), String::new()),
-        })
-        .collect())
-}
-
-/// Refusal for a diverged remote whose tree differs from local HEAD.
-fn diverged_content_message(
-    branch: &str,
-    target_branch: &str,
-    missing: &[(String, String)],
-    remote_only: u32,
-) -> String {
-    let mut listed = String::new();
-    for (sha, subject) in missing.iter().take(MAX_LISTED_COMMITS) {
-        listed.push_str(&format!("  {sha} {subject}\n"));
-    }
-    if missing.len() > MAX_LISTED_COMMITS {
-        listed.push_str(&format!(
-            "  (+{} more)\n",
-            missing.len() - MAX_LISTED_COMMITS
-        ));
-    }
-    let remote_note = if remote_only > 0 {
-        format!("origin/{branch} also has {remote_only} commit(s) not in local HEAD.\n")
-    } else {
-        String::new()
-    };
-    format!(
-        "refusing to squash-merge: origin/{branch} does not contain the content wt gated locally, \
-so merging the PR's remote head would silently drop {} local commit(s):\n{listed}{remote_note}\
-Nothing was pushed or merged. {}",
-        missing.len(),
-        restack_recovery(branch, target_branch)
-    )
-}
-
-fn abort_message(branch: &str, target_branch: &str) -> String {
-    format!(
-        "remote branch 'origin/{branch}' has commits not in the local squash; merge aborted. \
-To recover manually:\n\
-  git branch {branch}-v2 HEAD\n\
-  git push -u origin {branch}-v2\n\
-  gh pr close <old-pr-number> --comment 'Superseded by {branch}-v2'\n\
-  gh pr create --base {target_branch} --head {branch}-v2 --title ... --body ...\n\
-Or re-run with `[merge] on_diverged_remote = \"remote-squash\"` or `\"restack\"`."
-    )
 }
 
 fn find_open_pr(repo: &Repository, branch: &str) -> anyhow::Result<Option<u32>> {
@@ -907,54 +799,11 @@ will be collapsed into one commit on `{target_branch}` by the server-side squash
         .with_context(|| format!("failed to parse PR number from gh output: {out:?}"))
 }
 
-fn next_vn_name(repo: &Repository, branch: &str) -> anyhow::Result<String> {
-    // Start at v2; if -v2 already exists locally or remotely, go v3, v4, ...
-    // The branch is pushed to origin as part of restack, so we check both.
-    let mut n = 2u32;
-    loop {
-        let candidate = format!("{branch}-v{n}");
-        let local_exists = repo
-            .run_command_check(&[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{candidate}"),
-            ])
-            .unwrap_or(false);
-        let remote_exists = !repo
-            .run_command(&["ls-remote", "--heads", "origin", &candidate])
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
-        if !local_exists && !remote_exists {
-            return Ok(candidate);
-        }
-        n += 1;
-        if n > 99 {
-            return Err(anyhow!(
-                "exhausted -v2..-v99 candidates for branch '{branch}'; clean up old restacks"
-            ));
-        }
-    }
-}
-
 fn commit_subject(repo: &Repository, commit: &str) -> anyhow::Result<String> {
     Ok(repo
         .run_command(&["log", "-1", "--format=%s", commit])?
         .trim()
         .to_string())
-}
-
-fn supersession_body(original_branch: &str, closed_pr: Option<u32>) -> String {
-    let super_note = match closed_pr {
-        Some(n) => format!("Supersedes #{n}."),
-        None => "No prior PR found; this PR replaces the local-squash attempt.".to_string(),
-    };
-    format!(
-        "{super_note}\n\nOriginal branch: `{original_branch}`. Tree unchanged; squashed into a \
-single commit for clean main history. Opened automatically by `wt merge` after detecting a \
-non-fast-forward remote state."
-    )
 }
 
 fn parse_pr_number_from_url(url_or_number: &str) -> Option<u32> {
@@ -989,6 +838,191 @@ fn gh(repo: &Repository, args: &[&str]) -> anyhow::Result<String> {
         .into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Commit-status context wt posts once the pre-merge gates passed on the head
+/// it merges. A ruleset requiring this context admits wt's squash-merge.
+pub const PREMERGE_STATUS_CONTEXT: &str = "wt/pre-merge";
+
+/// GitHub's limit for a commit status description.
+const STATUS_DESCRIPTION_MAX_CHARS: usize = 140;
+
+/// Fail before anything is pushed or committed unless `gh` can authenticate.
+///
+/// Publishing needs `gh` for the PR, the status and the squash-merge; falling
+/// back to a silent local merge would hide that the branch never went through
+/// GitHub. `--hostname github.com` scopes the check to the host being published
+/// to: without it `gh auth status` fails when any other configured host is bad.
+pub fn ensure_gh_auth(repo: &Repository) -> anyhow::Result<()> {
+    let host = repo.origin_on_github_com().then_some("github.com");
+    let mut args = vec!["auth", "status"];
+    if let Some(host) = host {
+        args.extend(["--hostname", host]);
+    }
+    match gh(repo, &args) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let installed = e.downcast_ref::<GhError>().is_some();
+            Err(e.context(gh_auth_error(installed, host)))
+        }
+    }
+}
+
+/// Message for a failed [`ensure_gh_auth`]; `installed` is false when `gh`
+/// could not be run at all.
+fn gh_auth_error(installed: bool, host: Option<&str>) -> String {
+    let problem = if installed {
+        match host {
+            Some(host) => format!("`gh` is not authenticated for {host}"),
+            None => "`gh` is not authenticated".to_string(),
+        }
+    } else {
+        "`gh` (the GitHub CLI) is not installed or could not be run".to_string()
+    };
+    let fix = if installed {
+        "run `gh auth login`"
+    } else {
+        "install it (https://cli.github.com) and run `gh auth login`"
+    };
+    format!(
+        "wt merge publishes through GitHub, but {problem}. Nothing was pushed or merged. \
+To publish, {fix}, then re-run. To merge locally instead, set `[merge] push_to_origin = false` \
+in your wt config."
+    )
+}
+
+/// Description for the `wt/pre-merge` status, within GitHub's 140-character limit.
+fn premerge_status_description(gates: usize) -> String {
+    let description = format!("wt pre-merge: {gates} gate(s) passed locally");
+    description
+        .chars()
+        .take(STATUS_DESCRIPTION_MAX_CHARS)
+        .collect()
+}
+
+/// Refuse to vouch for `sha` unless its tree is the tree the gates ran on.
+///
+/// The merge is squash-merged from `sha`, so the status on it is the claim that
+/// the merged content passed the gates.
+fn ensure_tree_is_gated(repo: &Repository, sha: &str, gated: &GatedHead) -> anyhow::Result<()> {
+    let tree = rev_parse(repo, &format!("{sha}^{{tree}}"))?;
+    if tree == gated.tree {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to post `{PREMERGE_STATUS_CONTEXT}` on {sha}: its tree {tree} is not the tree \
+{} the gates passed on (commit {}). Nothing was merged. Re-run `wt merge` so the gates run on the \
+current branch.",
+        gated.tree,
+        gated.commit
+    ))
+}
+
+/// Post the `wt/pre-merge` success status on `sha`. Called only after the gates
+/// passed on that exact head and before the squash-merge, so a ruleset requiring
+/// the context admits the merge. A failure is an error: merging without the
+/// status would be refused by that ruleset anyway, and a silent skip would hide it.
+fn post_premerge_status(repo: &Repository, sha: &str, gates: usize) -> anyhow::Result<()> {
+    let path = format!("repos/:owner/:repo/statuses/{sha}");
+    let context = format!("context={PREMERGE_STATUS_CONTEXT}");
+    let description = format!("description={}", premerge_status_description(gates));
+    gh(
+        repo,
+        &[
+            "api",
+            "-X",
+            "POST",
+            &path,
+            "-f",
+            "state=success",
+            "-f",
+            &context,
+            "-f",
+            &description,
+        ],
+    )
+    .map(|_| ())
+    .with_context(|| {
+        format!(
+            "failed to post the `{PREMERGE_STATUS_CONTEXT}` commit status on {sha}; nothing was \
+merged (HTTP 403 means the token cannot write commit statuses)"
+        )
+    })
+}
+
+/// Remedy shared by every ruleset refusal that wt cannot satisfy.
+const RULESET_REMEDY: &str = "wt gates merges locally and runs no CI. Move those checks into \
+`[[pre-merge]]` gates and require only the `wt/pre-merge` status in the ruleset.";
+
+/// Turn a refused merge PUT into a message naming the ruleset requirement, or
+/// `None` when the failure is not a ruleset refusal (a timeout, a draft PR).
+///
+/// `status_posted` is whether wt posted `wt/pre-merge` before the PUT: a ruleset
+/// that still wants the status then rejected the one wt posted, which is a
+/// different fault (and a different fix) from gates that never ran.
+///
+/// Classified on stderr text, not the HTTP status: a draft PR is also a 405.
+fn classify_ruleset_refusal(stderr: &str, status_posted: bool) -> Option<String> {
+    let checks = required_status_checks(stderr);
+    if checks.iter().any(|c| c == PREMERGE_STATUS_CONTEXT) {
+        if status_posted {
+            return Some(format!(
+                "GitHub refused the squash-merge: the ruleset requires the \
+`{PREMERGE_STATUS_CONTEXT}` status and rejected the one wt posted after the pre-merge gates \
+passed. The usual cause is a source restriction on that required check (limited to a GitHub App \
+other than the token wt posts with). In the ruleset, set the `{PREMERGE_STATUS_CONTEXT}` check's \
+source to \"Any source\", or to the app that owns wt's token. Nothing was merged."
+            ));
+        }
+        return Some(format!(
+            "GitHub refused the squash-merge: the ruleset requires the \
+`{PREMERGE_STATUS_CONTEXT}` status and it is not satisfied. wt posts it only after the pre-merge \
+gates pass, so the gates were skipped (`--no-hooks`, declined approval or `verify = false`). \
+Re-run `wt merge` with hooks enabled. Nothing was merged."
+        ));
+    }
+    if !checks.is_empty() {
+        let names = checks
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "GitHub refused the squash-merge: a ruleset requires the status check(s) {names}, \
+which wt does not run. {RULESET_REMEDY} Nothing was merged."
+        ));
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("merge queue") {
+        return Some(format!(
+            "GitHub refused the squash-merge: the target branch requires its merge queue, which \
+a direct squash-merge bypasses. {RULESET_REMEDY} Remove the merge-queue rule. Nothing was merged."
+        ));
+    }
+    let rule_markers = [
+        "repository rule violations",
+        "required status check",
+        "base branch policy prohibits",
+    ];
+    if rule_markers.iter().any(|m| lower.contains(m)) {
+        return Some(format!(
+            "GitHub refused the squash-merge for a ruleset or branch-protection requirement wt \
+cannot satisfy (GitHub's message is below). {RULESET_REMEDY} Nothing was merged."
+        ));
+    }
+    None
+}
+
+/// Names from every `Required status check "<name>" is expected` in `stderr`.
+fn required_status_checks(stderr: &str) -> Vec<String> {
+    const MARKER: &str = "Required status check \"";
+    stderr
+        .match_indices(MARKER)
+        .filter_map(|(at, marker)| {
+            let rest = &stderr[at + marker.len()..];
+            rest.split_once('"').map(|(name, _)| name.to_string())
+        })
+        .collect()
 }
 
 /// A failed `gh` invocation. Typed so callers can inspect stderr (never the
@@ -1092,10 +1126,10 @@ mod tests {
         std::fs::write(wt.join("g.txt"), "local-only").unwrap();
         t.run_git_in(&wt, &["add", "g.txt"]);
         t.run_git_in(&wt, &["commit", "-m", "local commit"]);
-        assert!(matches!(
+        assert_eq!(
             classify_remote_state(&repo, "feature").unwrap(),
-            RemoteState::Diverges { behind, ahead } if behind > 0 && ahead > 0
-        ));
+            RemoteState::Diverges
+        );
     }
 
     #[test]
@@ -1125,28 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn supersession_body_with_prior_pr_references_number() {
-        let body = supersession_body("feat/x", Some(709));
-        assert!(body.contains("Supersedes #709"));
-        assert!(body.contains("feat/x"));
-    }
-
-    #[test]
-    fn supersession_body_without_prior_pr_notes_absence() {
-        let body = supersession_body("feat/x", None);
-        assert!(body.contains("No prior PR found"));
-    }
-
-    #[test]
-    fn abort_message_names_branches_and_fallback_strategies() {
-        let msg = abort_message("feat/x", "main");
-        assert!(msg.contains("feat/x"));
-        assert!(msg.contains("main"));
-        assert!(msg.contains("remote-squash"));
-        assert!(msg.contains("restack"));
-    }
-
-    #[test]
     fn pr_merge_api_path_uses_gh_owner_repo_placeholders() {
         assert_eq!(pr_merge_api_path(722), "repos/:owner/:repo/pulls/722/merge");
     }
@@ -1167,7 +1179,7 @@ mod tests {
         );
     }
 
-    // ---- BRW-3ECXCH: never squash-merge a remote head that lacks gated content ----
+    // ---- origin holds commits local HEAD lacks: wt stops, never folds them in ----
 
     fn git_in_wt(t: &TestRepo, wt: &std::path::Path, args: &[&str]) -> String {
         let mut full = vec!["-C", wt.to_str().unwrap()];
@@ -1185,116 +1197,242 @@ mod tests {
     }
 
     #[test]
-    fn incident_diverged_content_refused_before_gh() {
+    fn diverged_origin_stops_naming_the_foreign_commit_and_pushes_nothing() {
         let (t, wt) = pushed_feature();
         recreate_with_unpushed_commits(&t, &wt);
         let repo = Repository::at(&wt).unwrap();
-        assert!(matches!(
+        assert_eq!(
             classify_remote_state(&repo, "feature").unwrap(),
-            RemoteState::Diverges { .. }
-        ));
+            RemoteState::Diverges
+        );
         let origin_before = git_in_wt(&t, &wt, &["rev-parse", "origin/feature"]);
+        let foreign_short = git_in_wt(&t, &wt, &["rev-parse", "--short", "origin/feature"]);
 
-        let err = reconcile_and_push(
-            &repo,
-            "feature",
-            "main",
-            RemoteDivergenceStrategy::RemoteSquash,
-            false,
-            false,
-            None,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = format!(
+            "{:#}",
+            reconcile_and_push(&repo, "feature", "main", false, false, None, None).unwrap_err()
+        );
 
-        // Pure-git refusal: had it reached gh, the error would be about gh.
-        assert!(err.starts_with("refusing to squash-merge"), "got: {err}");
-        for subject in [
-            "commit B unpushed",
-            "commit C unpushed",
-            "commit A recreated",
-        ] {
-            assert!(err.contains(subject), "missing {subject}: {err}");
-        }
-        let head_b = git_in_wt(&t, &wt, &["rev-parse", "--short", "HEAD~1"]);
-        assert!(err.contains(&head_b), "missing short sha {head_b}: {err}");
+        // Pure-git stop: had it reached gh, the error would be about gh.
         assert!(
-            err.contains("restack") && err.contains("feature-v2"),
+            err.starts_with("origin/feature has 1 commit(s)"),
             "got: {err}"
         );
+        assert!(err.contains(&foreign_short), "names origin's commit: {err}");
+        assert!(err.contains("commit A"), "names its subject: {err}");
+        assert!(
+            !err.contains("commit B unpushed"),
+            "lists only origin's: {err}"
+        );
+        assert!(err.contains("git pull"), "tells the user to pull: {err}");
         assert_eq!(
             git_in_wt(&t, &wt, &["ls-remote", "origin", "feature"])
                 .split_whitespace()
                 .next()
                 .unwrap(),
             origin_before,
-            "refusal must not push"
+            "the stop must not push"
         );
     }
 
     #[test]
-    fn remote_tree_matches_local_true_after_local_squash() {
+    fn ahead_origin_stops_and_leaves_head_and_origin_alone() {
         let (t, wt) = pushed_feature();
-        t.commit_in_worktree(&wt, "g.txt", "g", "commit B");
+        let repo = Repository::at(&wt).unwrap();
+        let gated = GatedHead::at_head(&repo, 1).unwrap();
+        // Another session pushes commit B; local stays at the gated commit A.
+        t.commit_in_worktree(&wt, "b.txt", "b", "commit B from another session");
         t.run_git_in(&wt, &["push", "origin", "feature"]);
-        t.run_git_in(&wt, &["reset", "--soft", "main"]);
-        t.run_git_in(&wt, &["commit", "-m", "squashed A+B"]);
-        let repo = Repository::at(&wt).unwrap();
-        assert!(matches!(
-            classify_remote_state(&repo, "feature").unwrap(),
-            RemoteState::Diverges { .. }
-        ));
-        assert!(remote_tree_matches_local(&repo, "feature").unwrap());
+        let remote_b = head_sha(&repo).unwrap();
+        t.run_git_in(&wt, &["reset", "--hard", &gated.commit]);
+
+        let err = format!(
+            "{:#}",
+            reconcile_and_push(&repo, "feature", "main", false, false, None, Some(&gated))
+                .unwrap_err()
+        );
+
+        // Reaching this message (not a gh error) proves the Ahead arm was entered
+        // and stopped before any gh call.
+        assert!(err.contains("commit B from another session"), "{err}");
+        assert!(err.contains("git pull"), "{err}");
+        assert_eq!(head_sha(&repo).unwrap(), gated.commit, "HEAD untouched");
+        assert_eq!(
+            git_in_wt(&t, &wt, &["rev-parse", "origin/feature"]),
+            remote_b
+        );
     }
 
     #[test]
-    fn remote_tree_matches_local_false_when_content_added() {
+    fn ensure_no_foreign_commits_passes_when_origin_is_equal_ahead_or_absent() {
         let (t, wt) = pushed_feature();
-        t.commit_in_worktree(&wt, "g.txt", "g", "commit B");
         let repo = Repository::at(&wt).unwrap();
-        classify_remote_state(&repo, "feature").unwrap();
-        assert!(!remote_tree_matches_local(&repo, "feature").unwrap());
+        ensure_no_foreign_commits(&repo, "feature").unwrap();
+        t.commit_in_worktree(&wt, "g.txt", "g", "local only");
+        ensure_no_foreign_commits(&repo, "feature").unwrap();
+        ensure_no_foreign_commits(&repo, "never-pushed").unwrap();
     }
 
     #[test]
-    fn missing_local_commits_lists_only_unpushed() {
+    fn ensure_no_foreign_commits_stops_on_an_equal_tree_empty_commit() {
         let (t, wt) = pushed_feature();
-        t.commit_in_worktree(&wt, "g.txt", "g", "commit B");
-        t.commit_in_worktree(&wt, "h.txt", "h", "commit C");
         let repo = Repository::at(&wt).unwrap();
-        classify_remote_state(&repo, "feature").unwrap();
-        let missing = missing_local_commits(&repo, "feature").unwrap();
-        let subjects: Vec<&str> = missing.iter().map(|(_, s)| s.as_str()).collect();
-        assert_eq!(subjects, vec!["commit C", "commit B"]);
-        assert!(missing.iter().all(|(sha, _)| sha.len() >= 7));
+        let a = head_sha(&repo).unwrap();
+        t.run_git_in(
+            &wt,
+            &["commit", "--allow-empty", "-m", "empty X from elsewhere"],
+        );
+        t.run_git_in(&wt, &["push", "origin", "feature"]);
+        t.run_git_in(&wt, &["reset", "--hard", &a]);
+
+        let err = format!(
+            "{:#}",
+            ensure_no_foreign_commits(&repo, "feature").unwrap_err()
+        );
+        assert!(
+            err.contains("empty X from elsewhere"),
+            "no special case: {err}"
+        );
     }
 
     #[test]
-    fn diverged_content_message_lists_commits_and_recovery() {
-        let missing = vec![
+    fn ensure_no_foreign_commits_fetches_so_a_stale_tracking_ref_cannot_hide_a_push() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let clone = t.home_path().join("other-session");
+        let origin = t.remote_path().expect("bare origin").to_path_buf();
+        t.run_git(&[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ]);
+        t.run_git_in(&clone, &["config", "user.email", "t@example.com"]);
+        t.run_git_in(&clone, &["config", "user.name", "t"]);
+        t.run_git_in(&clone, &["checkout", "-q", "feature"]);
+        t.commit_in_worktree(&clone, "x.txt", "x", "X pushed from another clone");
+        t.run_git_in(&clone, &["push", "-q", "origin", "feature"]);
+
+        // This worktree has not fetched since: origin/feature is stale here.
+        let err = format!(
+            "{:#}",
+            ensure_no_foreign_commits(&repo, "feature").unwrap_err()
+        );
+        assert!(err.contains("X pushed from another clone"), "{err}");
+    }
+
+    #[test]
+    fn foreign_commits_error_lists_commits_and_says_pull() {
+        let (_t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let foreign = vec![
             ("abc1234".to_string(), "add widget".to_string()),
             ("def5678".to_string(), "fix widget".to_string()),
         ];
-        let msg = diverged_content_message("feat/x", "main", &missing, 1);
-        assert!(msg.contains("drop 2 local commit(s)"));
-        assert!(msg.contains("  abc1234 add widget\n  def5678 fix widget\n"));
-        assert!(msg.contains("origin/feat/x also has 1 commit(s)"));
-        assert!(msg.contains("on_diverged_remote = \"restack\""));
-        assert!(msg.contains("git branch feat/x-v2 HEAD"));
-        assert!(msg.contains("--base main --head feat/x-v2"));
+        let err = foreign_commits_error(&repo, "feature", &foreign, StopPoint::BeforePush).unwrap();
+        assert_eq!(
+            err.to_string(),
+            "origin/feature has 2 commit(s) that this branch does not",
+            "the header is one line"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("abc1234 add widget\ndef5678 fix widget\n"));
+        assert!(msg.contains("Nothing was pushed, posted or merged"));
+        assert!(
+            msg.contains("`git pull --ff-only origin feature`")
+                && msg.contains("re-run `wt merge`")
+        );
         assert!(!msg.contains("more)"));
     }
 
     #[test]
-    fn diverged_content_message_caps_listing() {
-        let missing: Vec<(String, String)> = (0..25)
+    fn foreign_commits_error_after_push_says_the_branch_was_pushed_and_names_the_pr() {
+        let (_t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let foreign = vec![("abc1234".to_string(), "add widget".to_string())];
+        let stop = StopPoint::AfterPush { pr_number: 42 };
+        let msg = format!(
+            "{:#}",
+            foreign_commits_error(&repo, "feature", &foreign, stop).unwrap()
+        );
+        assert!(
+            msg.contains("The branch was pushed (PR #42 is open)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("no status was posted and nothing was merged"),
+            "{msg}"
+        );
+        assert!(!msg.contains("Nothing was pushed"), "{msg}");
+    }
+
+    #[test]
+    fn foreign_commits_error_suggests_ff_only_when_origin_is_ahead_and_rebase_when_diverged() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let a = head_sha(&repo).unwrap();
+        t.run_git_in(&wt, &["commit", "--allow-empty", "-m", "from elsewhere"]);
+        t.run_git_in(&wt, &["push", "origin", "feature"]);
+        t.run_git_in(&wt, &["reset", "--hard", &a]);
+
+        let ahead = format!(
+            "{:#}",
+            ensure_no_foreign_commits(&repo, "feature").unwrap_err()
+        );
+        assert!(
+            ahead.contains("`git pull --ff-only origin feature`"),
+            "{ahead}"
+        );
+        assert!(!ahead.contains("--rebase"), "{ahead}");
+
+        t.commit_in_worktree(&wt, "local.txt", "l", "local only");
+        let diverged = format!(
+            "{:#}",
+            ensure_no_foreign_commits(&repo, "feature").unwrap_err()
+        );
+        assert!(
+            diverged.contains("`git pull --rebase origin feature`"),
+            "{diverged}"
+        );
+        assert!(!diverged.contains("--ff-only"), "{diverged}");
+    }
+
+    #[test]
+    fn suggested_pull_command_works_when_branch_has_no_upstream() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let a = head_sha(&repo).unwrap();
+        t.run_git_in(&wt, &["commit", "--allow-empty", "-m", "from elsewhere"]);
+        t.run_git_in(&wt, &["push", "origin", "feature"]);
+        t.run_git_in(&wt, &["reset", "--hard", &a]);
+        t.run_git_in(&wt, &["branch", "--unset-upstream"]);
+
+        let msg = format!(
+            "{:#}",
+            ensure_no_foreign_commits(&repo, "feature").unwrap_err()
+        );
+        let command = "git pull --ff-only origin feature";
+        assert!(msg.contains(&format!("`{command}`")), "{msg}");
+        let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+        t.run_git_in(&wt, &args);
+        assert_eq!(count_commits(&repo, "HEAD..origin/feature").unwrap(), 0);
+        assert_eq!(count_commits(&repo, "origin/feature..HEAD").unwrap(), 0);
+    }
+
+    #[test]
+    fn foreign_commits_error_caps_listing() {
+        let (_t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let foreign: Vec<(String, String)> = (0..25)
             .map(|i| (format!("{i:07x}"), format!("commit {i}")))
             .collect();
-        let msg = diverged_content_message("b", "main", &missing, 0);
+        let msg = format!(
+            "{:#}",
+            foreign_commits_error(&repo, "feature", &foreign, StopPoint::BeforePush).unwrap()
+        );
         assert!(msg.contains("commit 19"));
         assert!(!msg.contains("commit 20"));
         assert!(msg.contains("(+5 more)"));
-        assert!(!msg.contains("not in local HEAD"));
     }
 
     #[test]
@@ -1463,54 +1601,269 @@ context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
         assert!(!is_ref_already_gone(&e));
     }
 
-    // ---- F1: the equal-tree guard must also predict GitHub's squash ----
+    // ---- publish guards: gh auth, wt/pre-merge status, ruleset refusals ----
 
-    /// Remote: A then B (based on main M1). Target then advances to M2 and local
-    /// is re-squashed onto M2 with the same tree as the remote head.
-    fn diverged_on_newer_target() -> (TestRepo, std::path::PathBuf) {
+    #[test]
+    fn gated_head_records_the_commit_and_its_tree() {
         let (t, wt) = pushed_feature();
-        t.commit_in_worktree(&wt, "g.txt", "g", "commit B");
-        t.run_git_in(&wt, &["push", "origin", "feature"]);
-        std::fs::write(t.root_path().join("m2.txt"), "m2").unwrap();
-        t.run_git(&["add", "m2.txt"]);
-        t.run_git(&["commit", "-m", "M2 on main"]);
-        t.run_git(&["push", "origin", "main"]);
-        t.run_git_in(&wt, &["reset", "--soft", "main"]);
-        t.run_git_in(&wt, &["commit", "-m", "squashed A+B on M2"]);
-        (t, wt)
+        let repo = Repository::at(&wt).unwrap();
+        let gated = GatedHead::at_head(&repo, 2).unwrap();
+        assert_eq!(gated.commit, git_in_wt(&t, &wt, &["rev-parse", "HEAD"]));
+        assert_eq!(
+            gated.tree,
+            git_in_wt(&t, &wt, &["rev-parse", "HEAD^{tree}"])
+        );
+        assert_eq!(gated.gates, 2);
     }
 
     #[test]
-    fn github_squash_check_refuses_equal_tree_head_based_on_older_target() {
-        let (_t, wt) = diverged_on_newer_target();
+    fn ensure_tree_is_gated_accepts_a_new_commit_with_the_gated_tree() {
+        let (t, wt) = pushed_feature();
         let repo = Repository::at(&wt).unwrap();
-        assert!(matches!(
-            classify_remote_state(&repo, "feature").unwrap(),
-            RemoteState::Diverges { .. }
-        ));
-        assert!(
-            remote_tree_matches_local(&repo, "feature").unwrap(),
-            "the equal-tree guard alone passes this head"
+        let gated = GatedHead::at_head(&repo, 1).unwrap();
+        // A different commit, same tree: what an equal-content rebase produces.
+        let same_tree = git_in_wt(
+            &t,
+            &wt,
+            &["commit-tree", &gated.tree, "-m", "same tree, new commit"],
         );
-        let err = ensure_github_squash_matches_gated(&repo, "feature", "main")
+        ensure_tree_is_gated(&repo, &same_tree, &gated).unwrap();
+    }
+
+    #[test]
+    fn ensure_tree_is_gated_refuses_a_commit_with_another_tree() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let gated = GatedHead::at_head(&repo, 1).unwrap();
+        t.commit_in_worktree(&wt, "extra.txt", "x", "pushed after gating");
+        let extra = head_sha(&repo).unwrap();
+        let err = ensure_tree_is_gated(&repo, &extra, &gated)
             .unwrap_err()
             .to_string();
-        assert!(err.starts_with("refusing to squash-merge"), "got: {err}");
-        assert!(err.contains("older main"), "got: {err}");
-        assert!(
-            err.contains("feature-v2") && err.contains("restack"),
-            "got: {err}"
-        );
+        assert!(err.contains("refusing to post"), "{err}");
+        assert!(err.contains(&extra), "names the commit: {err}");
+        assert!(err.contains(&gated.tree), "names the gated tree: {err}");
+    }
+
+    // ---- the central tree guard and the pre-POST foreign-commit guard in land_pr ----
+
+    fn land_request<'a>(head: &'a str, gated: &'a GatedHead) -> LandRequest<'a> {
+        LandRequest {
+            pr_number: 1,
+            branch: "feature",
+            target_branch: "main",
+            head,
+            squash_message: None,
+            gated: Some(gated),
+        }
     }
 
     #[test]
-    fn github_squash_check_passes_equal_tree_on_current_target() {
+    fn land_pr_refuses_a_head_whose_tree_is_not_the_gated_tree_before_any_gh_call() {
         let (t, wt) = pushed_feature();
-        t.commit_in_worktree(&wt, "g.txt", "g", "commit B");
-        t.run_git_in(&wt, &["push", "origin", "feature"]);
-        t.run_git_in(&wt, &["reset", "--soft", "main"]);
-        t.run_git_in(&wt, &["commit", "-m", "squashed A+B"]);
         let repo = Repository::at(&wt).unwrap();
-        ensure_github_squash_matches_gated(&repo, "feature", "main").unwrap();
+        let gated = GatedHead::at_head(&repo, 1).unwrap();
+        // A commit on a different tree, as if HEAD moved after the gates ran.
+        let other_tree = git_in_wt(&t, &wt, &["rev-parse", "main^{tree}"]);
+        assert_ne!(other_tree, gated.tree);
+        let other = git_in_wt(&t, &wt, &["commit-tree", &other_tree, "-m", "other tree"]);
+
+        let err = land_pr(&repo, &land_request(&other, &gated))
+            .unwrap_err()
+            .to_string();
+
+        // `ensure_tree_is_gated` is the statement right before the status POST and
+        // the merge PUT: its message, not a gh error, proves neither was reached.
+        assert!(err.contains("refusing to post"), "{err}");
+        assert!(err.contains(&other), "{err}");
+        assert!(!err.contains("failed to post"), "no POST attempted: {err}");
+        assert!(!err.contains("squash-merge"), "no PUT attempted: {err}");
+    }
+
+    #[test]
+    fn land_pr_stops_on_a_commit_pushed_to_origin_since_the_push() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        let gated = GatedHead::at_head(&repo, 1).unwrap();
+        let clone = t.home_path().join("late-clone");
+        let origin = t.remote_path().expect("bare origin").to_path_buf();
+        t.run_git(&[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ]);
+        t.run_git_in(&clone, &["config", "user.email", "t@example.com"]);
+        t.run_git_in(&clone, &["config", "user.name", "t"]);
+        t.run_git_in(&clone, &["checkout", "-q", "feature"]);
+        t.commit_in_worktree(&clone, "late.txt", "l", "pushed while wt was landing");
+        t.run_git_in(&clone, &["push", "-q", "origin", "feature"]);
+
+        let err = format!(
+            "{:#}",
+            land_pr(&repo, &land_request(&gated.commit, &gated)).unwrap_err()
+        );
+
+        assert!(err.contains("pushed while wt was landing"), "{err}");
+        assert!(err.contains("git pull"), "{err}");
+        assert!(
+            err.contains("The branch was pushed (PR #1 is open)"),
+            "land_pr reports what happened: {err}"
+        );
+        assert!(!err.contains("Nothing was pushed"), "{err}");
+        assert!(!err.contains("failed to post"), "no POST attempted: {err}");
+    }
+
+    #[test]
+    fn origin_has_branch_matches_the_exact_ref_only() {
+        let (t, wt) = pushed_feature();
+        t.run_git_in(&wt, &["push", "origin", "feature:refs/heads/old/other"]);
+        let repo = Repository::at(&wt).unwrap();
+        assert!(origin_has_branch(&repo, "feature").unwrap());
+        assert!(origin_has_branch(&repo, "old/other").unwrap());
+        // `other` tail-matches `old/other` under a short ls-remote pattern.
+        assert!(!origin_has_branch(&repo, "other").unwrap());
+    }
+
+    #[test]
+    fn fetch_origin_branch_updates_the_tracking_ref_when_the_fetch_refspec_omits_it() {
+        let (t, wt) = pushed_feature();
+        let repo = Repository::at(&wt).unwrap();
+        // Narrow the fetch refspec so `main` has no tracking mapping.
+        t.run_git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/feature:refs/remotes/origin/feature",
+        ]);
+        let before = git_in_wt(&t, &wt, &["rev-parse", "origin/main"]);
+        let clone = t.home_path().join("mover-clone");
+        let origin = t.remote_path().expect("bare origin").to_path_buf();
+        t.run_git(&[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ]);
+        t.run_git_in(&clone, &["config", "user.email", "t@example.com"]);
+        t.run_git_in(&clone, &["config", "user.name", "t"]);
+        t.commit_in_worktree(&clone, "moved.txt", "m", "main moved");
+        t.run_git_in(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        let moved = git_in_wt(&t, &clone, &["rev-parse", "HEAD"]);
+
+        repo.run_command(&["fetch", "origin", "main"]).unwrap();
+        assert_eq!(
+            git_in_wt(&t, &wt, &["rev-parse", "origin/main"]),
+            before,
+            "a plain fetch leaves the unmapped tracking ref stale"
+        );
+        fetch_origin_branch(&repo, "main").unwrap();
+        assert_eq!(git_in_wt(&t, &wt, &["rev-parse", "origin/main"]), moved);
+    }
+
+    #[test]
+    fn gh_auth_error_not_installed_says_install_and_login() {
+        let msg = gh_auth_error(false, Some("github.com"));
+        assert!(msg.contains("not installed"), "{msg}");
+        assert!(msg.contains("gh auth login"), "{msg}");
+        assert!(
+            msg.contains("push_to_origin = false"),
+            "opt-out named: {msg}"
+        );
+        assert!(msg.contains("Nothing was pushed"), "{msg}");
+    }
+
+    #[test]
+    fn gh_auth_error_unauthenticated_names_host_and_fix() {
+        let msg = gh_auth_error(true, Some("github.com"));
+        assert!(msg.contains("not authenticated for github.com"), "{msg}");
+        assert!(msg.contains("gh auth login"), "{msg}");
+        assert!(!msg.contains("not installed"), "{msg}");
+        assert!(msg.contains("push_to_origin = false"), "{msg}");
+    }
+
+    #[test]
+    fn gh_auth_error_without_host_omits_it() {
+        assert!(gh_auth_error(true, None).contains("`gh` is not authenticated."));
+    }
+
+    #[test]
+    fn premerge_status_description_counts_gates_within_limit() {
+        let d = premerge_status_description(3);
+        assert!(d.contains('3'), "{d}");
+        assert!(d.chars().count() <= STATUS_DESCRIPTION_MAX_CHARS, "{d}");
+        let huge = premerge_status_description(usize::MAX);
+        assert!(huge.chars().count() <= STATUS_DESCRIPTION_MAX_CHARS);
+    }
+
+    #[test]
+    fn required_status_checks_extracts_every_name() {
+        let stderr = "Repository rule violations found\n\nRequired status check \"build\" is \
+expected.\n\nRequired status check \"lint (ubuntu)\" is expected. (HTTP 405)";
+        assert_eq!(required_status_checks(stderr), ["build", "lint (ubuntu)"]);
+    }
+
+    #[test]
+    fn ruleset_refusal_names_required_checks_and_remedy() {
+        let stderr = "gh: Repository rule violations found\n\nRequired status check \"build\" is \
+expected.\n (HTTP 405)";
+        let msg = classify_ruleset_refusal(stderr, false).expect("ruleset refusal");
+        assert!(msg.contains("\"build\""), "{msg}");
+        assert!(msg.contains("[[pre-merge]]"), "remedy: {msg}");
+        assert!(
+            msg.contains("only the `wt/pre-merge` status"),
+            "remedy: {msg}"
+        );
+        assert!(msg.contains("Nothing was merged"), "{msg}");
+    }
+
+    #[test]
+    fn ruleset_refusal_for_wt_status_says_gates_were_skipped() {
+        let stderr = "Required status check \"wt/pre-merge\" is expected. (HTTP 405)";
+        let msg = classify_ruleset_refusal(stderr, false).expect("ruleset refusal");
+        assert!(msg.contains("gates were skipped"), "{msg}");
+        assert!(msg.contains("--no-hooks"), "{msg}");
+    }
+
+    #[test]
+    fn ruleset_refusal_for_a_posted_wt_status_blames_the_ruleset_not_the_gates() {
+        let stderr = "Required status check \"wt/pre-merge\" is expected. (HTTP 405)";
+        let msg = classify_ruleset_refusal(stderr, true).expect("ruleset refusal");
+        assert!(msg.contains("rejected the one wt posted"), "{msg}");
+        assert!(msg.contains("source"), "ruleset fix named: {msg}");
+        assert!(msg.contains("Any source"), "{msg}");
+        assert!(!msg.contains("gates were skipped"), "{msg}");
+        assert!(!msg.contains("--no-hooks"), "{msg}");
+    }
+
+    #[test]
+    fn ruleset_refusal_names_merge_queue() {
+        let msg = classify_ruleset_refusal(
+            "Changes must be made through the merge queue (HTTP 405)",
+            false,
+        )
+        .expect("ruleset refusal");
+        assert!(msg.contains("merge queue"), "{msg}");
+        assert!(msg.contains("[[pre-merge]]"), "{msg}");
+    }
+
+    #[test]
+    fn ruleset_refusal_without_named_check_is_still_classified() {
+        let msg =
+            classify_ruleset_refusal("gh: Repository rule violations found (HTTP 405)", false)
+                .expect("ruleset refusal");
+        assert!(msg.contains("ruleset"), "{msg}");
+    }
+
+    #[test]
+    fn non_ruleset_failures_are_not_classified() {
+        assert_eq!(
+            classify_ruleset_refusal("gh: Pull Request is still a draft (HTTP 405)", false),
+            None
+        );
+        assert_eq!(
+            classify_ruleset_refusal("context deadline exceeded (Client.Timeout exceeded)", true),
+            None
+        );
+        assert_eq!(classify_ruleset_refusal("", false), None);
     }
 }

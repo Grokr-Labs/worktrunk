@@ -90,7 +90,10 @@ mod types;
 
 // Re-export public types and functions
 pub use push::{handle_no_ff_merge, handle_push};
-pub use remote_reconcile::reconcile_and_push;
+pub use remote_reconcile::{
+    GatedHead, ensure_gh_auth, ensure_no_foreign_commits, fetch_origin_branch, origin_has_branch,
+    reconcile_and_push,
+};
 // `ReconcileOutcome` is exposed for downstream consumers (future subcommands /
 // external integrators). `handle_merge` itself doesn't inspect the variant —
 // every non-error outcome means GitHub already merged the target, so the

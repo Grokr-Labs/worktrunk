@@ -13,35 +13,6 @@ use crate::config::HooksConfig;
 use crate::config::commands::CommandConfig;
 use crate::config::is_default;
 
-/// Env var set by wt on every subprocess it spawns (see `shell_exec.rs`).
-/// Presence indicates the wt invocation is nested inside another wt
-/// lifecycle (e.g. a hook calling wt), which in the Grokr-Labs fork is
-/// treated as an "agent session" for context-dependent defaults.
-const HOOK_CONTEXT_ENV_VAR: &str = "WT_HOOK_CONTEXT";
-
-/// Env var set by Claude Code when executing tools. Presence indicates
-/// wt is running as part of an agent-driven workflow, where the swarm
-/// defaults (`push_to_origin = true`) are appropriate.
-const CLAUDE_AGENT_ENV_VAR: &str = "CLAUDE_AGENT_ID";
-
-/// Returns true when wt is running inside an agent-driven context, used
-/// to pick context-aware defaults for config fields (e.g. `push_to_origin`).
-/// Agent sessions default to the remote-reconciliation path; humans default
-/// to the pre-`v0.38` opt-in model.
-fn is_agent_session_default() -> bool {
-    is_agent_session(|var| std::env::var_os(var).is_some())
-}
-
-/// Pure core of [`is_agent_session_default`] — takes an env presence
-/// predicate so unit tests can inject arbitrary env without racing with
-/// the process-global env.
-fn is_agent_session<F>(env_present: F) -> bool
-where
-    F: Fn(&str) -> bool,
-{
-    env_present(HOOK_CONTEXT_ENV_VAR) || env_present(CLAUDE_AGENT_ENV_VAR)
-}
-
 /// What to stage before committing
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
@@ -262,48 +233,6 @@ impl Merge for CommitConfig {
     }
 }
 
-/// How to reconcile a local-squashed feature branch against a remote branch
-/// that already carries the pre-squash commits.
-///
-/// In agent-only workflows, feature branches are pushed to origin with
-/// intermediate commits because CI, PR review, and multi-session handoffs all
-/// require the commits to be resolvable on the remote. When `wt merge` later
-/// produces a local squash of the same branch, a plain `git push` fails
-/// non-fast-forward. Force-push is disallowed by convention in governed repos.
-///
-/// This enum names the three strategies available to recover without
-/// force-pushing.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
-)]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteDivergenceStrategy {
-    /// Delegate the squash to the remote via `gh pr merge --squash`. Safest and
-    /// fastest: no force-push, no secondary branches, `main` ends up with one
-    /// clean squash commit. Requires an open PR (wt opens a draft one if
-    /// absent and `auto_open_pr_if_missing` is true).
-    ///
-    /// GitHub squashes the PR's REMOTE head, so wt proceeds only when that head's
-    /// tree equals local HEAD's tree (a local squash or rebase of the same
-    /// content). Otherwise it refuses, naming the unpushed local commits and the
-    /// `restack` recovery. It also refuses when that head is based on an older
-    /// target than local HEAD, because GitHub's squash would then differ from
-    /// the gated content. The merge is bound to the verified head sha, and the
-    /// squash commit is checked against the gated content afterwards.
-    #[default]
-    RemoteSquash,
-
-    /// Create `<branch>-vN` from the local squash, push it as a fresh remote
-    /// branch, close the current PR as superseded, and open a new PR with the
-    /// `-vN` branch as head. Canonical pwm-os recovery pattern.
-    Restack,
-
-    /// Fail the merge with a clear error naming the recovery commands. No
-    /// side effects. Intended for careful human-supervised runs.
-    Abort,
-}
-
 /// Configuration for the `wt merge` command
 ///
 /// Note: `stage` defaults from `[commit]` section, not here.
@@ -335,21 +264,18 @@ pub struct MergeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ff: Option<bool>,
 
-    /// Have wt push the feature branch to origin during merge, with divergence-
-    /// aware reconciliation (default: false).
+    /// Have wt publish the branch through GitHub during merge (default: true
+    /// when `origin` is on github.com, false otherwise).
     ///
-    /// When false, origin push remains a project-level `[[pre-merge]]` hook
-    /// responsibility — the pre-`v0.38` behavior. When true, wt performs the
-    /// push itself using the strategy in `on_diverged_remote` if the remote
-    /// has diverged from the local squash. Projects enabling this should
-    /// remove their project-level push hook to avoid a double-push.
+    /// When publishing, wt pushes the branch, opens or reuses a PR and
+    /// squash-merges it bound to the verified head. Pre-merge gates run locally
+    /// and wt posts a `wt/pre-merge` commit status on the pushed commit; no CI
+    /// runner is involved. Requires an authenticated `gh`. Set `false` to
+    /// opt out and merge locally; origin push then stays a project-level
+    /// `[[pre-merge]]` hook responsibility. Explicit `true` also publishes to a
+    /// non-github.com origin (GitHub Enterprise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_to_origin: Option<bool>,
-
-    /// Strategy to apply when `push_to_origin = true` and the local squash
-    /// diverges from the remote (default: `remote-squash`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_diverged_remote: Option<RemoteDivergenceStrategy>,
 
     /// When `push_to_origin = true` and remote-squash requires an open PR
     /// that doesn't exist, auto-open a PR targeting the merge target
@@ -398,25 +324,14 @@ impl MergeConfig {
         self.ff.unwrap_or(true)
     }
 
-    /// Whether wt pushes the feature branch to origin itself.
+    /// Whether wt publishes the branch through GitHub itself.
     ///
-    /// Default is `false` for humans — origin push stays a project-level
-    /// `[[pre-merge]]` hook responsibility, preserving the pre-`v0.38` model.
-    /// In agent sessions (detected via `WT_HOOK_CONTEXT` or `CLAUDE_AGENT_ID`)
-    /// the default flips to `true` so agents get divergence-aware remote
-    /// reconciliation without per-project config opt-in — this eliminates the
-    /// manual `wt-restack` dance that swarm workflows previously required when
-    /// a feature branch was pushed to origin before the local squash.
-    ///
-    /// An explicit `push_to_origin = true|false` in config always wins over
-    /// the context-default.
-    pub fn push_to_origin(&self) -> bool {
-        self.push_to_origin.unwrap_or_else(is_agent_session_default)
-    }
-
-    /// Strategy for reconciling a diverged remote (default: `RemoteSquash`).
-    pub fn on_diverged_remote(&self) -> RemoteDivergenceStrategy {
-        self.on_diverged_remote.unwrap_or_default()
+    /// `origin_on_github` says whether `origin` is on github.com. With no
+    /// explicit setting the default follows it, so humans and agents behave the
+    /// same. An explicit `push_to_origin = true|false` always wins; `false` is
+    /// the opt-out.
+    pub fn push_to_origin(&self, origin_on_github: bool) -> bool {
+        self.push_to_origin.unwrap_or(origin_on_github)
     }
 
     /// Whether to auto-open a PR when remote-squash needs one (default: true).
@@ -444,7 +359,6 @@ impl Merge for MergeConfig {
             verify: other.verify.or(self.verify),
             ff: other.ff.or(self.ff),
             push_to_origin: other.push_to_origin.or(self.push_to_origin),
-            on_diverged_remote: other.on_diverged_remote.or(self.on_diverged_remote),
             auto_open_pr_if_missing: other
                 .auto_open_pr_if_missing
                 .or(self.auto_open_pr_if_missing),
@@ -631,58 +545,29 @@ pub struct UserProjectOverrides {
 }
 
 #[cfg(test)]
-mod agent_session_default_tests {
+mod push_to_origin_tests {
     use super::*;
 
-    #[test]
-    fn agent_session_false_when_no_env_set() {
-        assert!(!is_agent_session(|_| false));
-    }
-
-    #[test]
-    fn agent_session_true_when_wt_hook_context_set() {
-        assert!(is_agent_session(|v| v == HOOK_CONTEXT_ENV_VAR));
-    }
-
-    #[test]
-    fn agent_session_true_when_claude_agent_id_set() {
-        assert!(is_agent_session(|v| v == CLAUDE_AGENT_ENV_VAR));
-    }
-
-    #[test]
-    fn push_to_origin_defaults_false_for_humans() {
-        let config = MergeConfig::default();
-        let would_push = config.push_to_origin.unwrap_or(false);
-        assert!(!would_push);
-    }
-
-    #[test]
-    fn push_to_origin_defaults_true_for_agents() {
-        let config = MergeConfig::default();
-        let would_push = config.push_to_origin.unwrap_or(true);
-        assert!(would_push);
-    }
-
-    #[test]
-    fn explicit_false_wins_over_agent_default() {
-        let config = MergeConfig {
-            push_to_origin: Some(false),
+    fn with(push_to_origin: Option<bool>) -> MergeConfig {
+        MergeConfig {
+            push_to_origin,
             ..Default::default()
-        };
-        let resolved = config.push_to_origin.unwrap_or(true);
-        assert!(
-            !resolved,
-            "explicit push_to_origin=false must win over agent default"
-        );
+        }
     }
 
     #[test]
-    fn explicit_true_same_in_agent_and_human() {
-        let config = MergeConfig {
-            push_to_origin: Some(true),
-            ..Default::default()
-        };
-        assert!(config.push_to_origin.unwrap_or(false));
-        assert!(config.push_to_origin.unwrap_or(true));
+    fn unset_follows_whether_origin_is_on_github() {
+        assert!(with(None).push_to_origin(true));
+        assert!(!with(None).push_to_origin(false));
+    }
+
+    #[test]
+    fn explicit_false_opts_out_on_a_github_origin() {
+        assert!(!with(Some(false)).push_to_origin(true));
+    }
+
+    #[test]
+    fn explicit_true_publishes_without_a_github_origin() {
+        assert!(with(Some(true)).push_to_origin(false));
     }
 }

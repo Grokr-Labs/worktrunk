@@ -18,20 +18,18 @@ use crate::common::{wt_bin, wt_command};
 use std::process::Command;
 
 /// Per-test temp user config that opts the sandbox project into the v0.38
-/// reconciliation path (`push_to_origin = true`) and selects a divergence
-/// strategy. Held by the test for the lifetime of `wt merge` so the file
+/// reconciliation path (`push_to_origin = true`). Held by the test for the lifetime of `wt merge` so the file
 /// pointed to by `WORKTRUNK_CONFIG_PATH` doesn't disappear mid-invocation.
 struct E2eEnv {
     config_path: tempfile::NamedTempFile,
 }
 
 impl E2eEnv {
-    fn new(sandbox: &SandboxRepo, on_diverged: &str) -> Self {
+    fn new(sandbox: &SandboxRepo) -> Self {
         let project_id = format!("github.com/{}", sandbox.full_name);
         let body = format!(
             r#"[projects."{project_id}".merge]
 push_to_origin = true
-on_diverged_remote = "{on_diverged}"
 auto_open_pr_if_missing = true
 draft = false
 "#
@@ -141,7 +139,7 @@ fn e2e_remote_reconcile_absent_first_push() {
     require_gh_auth();
     let _ = wt_bin(); // confirm the binary exists before paying repo-creation cost
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
     let wt_path = make_feature_worktree(&sandbox, "feat/absent");
     commit_in(&wt_path, "feature.txt", "feature\n", "feat: add feature");
@@ -174,7 +172,7 @@ fn e2e_remote_reconcile_absent_first_push() {
 fn e2e_remote_reconcile_in_sync_already_pushed() {
     require_gh_auth();
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
     let wt_path = make_feature_worktree(&sandbox, "feat/insync");
     commit_in(&wt_path, "feature.txt", "feature\n", "feat: add feature");
@@ -193,14 +191,14 @@ fn e2e_remote_reconcile_in_sync_already_pushed() {
 }
 
 // ============================================================================
-// 3. Ahead — remote received commits while we worked → RebasedAndPushed
+// 3. Ahead — remote received commits while we worked → wt stops, names them
 // ============================================================================
 #[test]
 #[ignore = "requires gh auth + creates a real GitHub repo; run via `cargo test -- --ignored`"]
-fn e2e_remote_reconcile_ahead_rebased_and_pushed() {
+fn e2e_remote_reconcile_ahead_stops_and_names_the_commit() {
     require_gh_auth();
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
     let wt_path = make_feature_worktree(&sandbox, "feat/ahead");
     commit_in(&wt_path, "feature.txt", "feature v1\n", "feat: v1");
@@ -241,29 +239,30 @@ fn e2e_remote_reconcile_ahead_rebased_and_pushed() {
         .status()
         .unwrap();
 
-    // Local now needs the sibling commit; wt merge should rebase + push.
+    // Local lacks the sibling commit; wt never folds it in: it stops and says so.
     let (out, code) = run_wt_merge(&sandbox, &env, &wt_path);
-    assert_eq!(code, 0, "wt merge expected to succeed; got:\n{out}");
-    assert_outcome_contains(&out, "RebasedAndPushed");
-    assert_main_worktree_clean_after_merge(&sandbox);
+    assert_ne!(code, 0, "wt merge expected to stop; got:\n{out}");
+    assert_outcome_contains(&out, "feat: sibling");
+    assert_outcome_contains(&out, "git pull");
 }
 
 // ============================================================================
-// 4. Diverges + RemoteSquash — local squash diverges from remote history → RemoteSquashed
+// 4. Diverges — local squash differs from origin's history → wt stops, names
+//    origin's commits, touches nothing
 // ============================================================================
 #[test]
 #[ignore = "requires gh auth + creates a real GitHub repo; run via `cargo test -- --ignored`"]
-fn e2e_remote_reconcile_diverges_remote_squash() {
+fn e2e_remote_reconcile_diverges_stops_and_names_origin_commits() {
     require_gh_auth();
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
-    let wt_path = make_feature_worktree(&sandbox, "feat/divergesquash");
+    let wt_path = make_feature_worktree(&sandbox, "feat/diverge");
     // Two commits pushed to origin first…
     commit_in(&wt_path, "a.txt", "a\n", "feat: a");
     commit_in(&wt_path, "b.txt", "b\n", "feat: b");
     Command::new("git")
-        .args(["push", "--quiet", "-u", "origin", "feat/divergesquash"])
+        .args(["push", "--quiet", "-u", "origin", "feat/diverge"])
         .current_dir(&wt_path)
         .status()
         .unwrap();
@@ -280,99 +279,10 @@ fn e2e_remote_reconcile_diverges_remote_squash() {
         .unwrap();
 
     let (out, code) = run_wt_merge(&sandbox, &env, &wt_path);
-    assert_eq!(code, 0, "wt merge expected to succeed; got:\n{out}");
-    assert_outcome_contains(&out, "RemoteSquashed");
-    assert_main_worktree_clean_after_merge(&sandbox);
-}
-
-// ============================================================================
-// 5. Diverges + Restack — local squash diverges → Restacked + new -v2 PR
-// ============================================================================
-#[test]
-#[ignore = "requires gh auth + creates a real GitHub repo; run via `cargo test -- --ignored`"]
-fn e2e_remote_reconcile_diverges_restack() {
-    require_gh_auth();
-    let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "restack");
-
-    let wt_path = make_feature_worktree(&sandbox, "feat/divergerestack");
-    commit_in(&wt_path, "a.txt", "a\n", "feat: a");
-    commit_in(&wt_path, "b.txt", "b\n", "feat: b");
-    Command::new("git")
-        .args(["push", "--quiet", "-u", "origin", "feat/divergerestack"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-    // Open the original PR explicitly so restack has one to close.
-    Command::new("gh")
-        .args([
-            "pr",
-            "create",
-            "--base",
-            "main",
-            "--head",
-            "feat/divergerestack",
-            "--title",
-            "feat: divergerestack",
-            "--body",
-            "original PR for restack test",
-        ])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-    // Local squash.
-    Command::new("git")
-        .args(["reset", "--soft", "HEAD~2"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "--quiet", "-m", "feat: squashed restack"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-
-    let (out, code) = run_wt_merge(&sandbox, &env, &wt_path);
-    assert_eq!(code, 0, "wt merge expected to succeed; got:\n{out}");
-    assert_outcome_contains(&out, "Restacked");
-    assert_outcome_contains(&out, "v2");
-    assert_main_worktree_clean_after_merge(&sandbox);
-}
-
-// ============================================================================
-// 6. Diverges + Abort — fail with a clear error, no side effects
-// ============================================================================
-#[test]
-#[ignore = "requires gh auth + creates a real GitHub repo; run via `cargo test -- --ignored`"]
-fn e2e_remote_reconcile_diverges_abort() {
-    require_gh_auth();
-    let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "abort");
-
-    let wt_path = make_feature_worktree(&sandbox, "feat/divergeabort");
-    commit_in(&wt_path, "a.txt", "a\n", "feat: a");
-    commit_in(&wt_path, "b.txt", "b\n", "feat: b");
-    Command::new("git")
-        .args(["push", "--quiet", "-u", "origin", "feat/divergeabort"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["reset", "--soft", "HEAD~2"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "--quiet", "-m", "feat: squashed abort"])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap();
-
-    let (out, code) = run_wt_merge(&sandbox, &env, &wt_path);
-    assert_ne!(code, 0, "wt merge expected to fail with abort; got:\n{out}");
-    // The error message should mention recovery commands.
-    assert_outcome_contains(&out, "remote-squash");
-    assert_outcome_contains(&out, "restack");
+    assert_ne!(code, 0, "wt merge expected to stop; got:\n{out}");
+    assert_outcome_contains(&out, "feat: a");
+    assert_outcome_contains(&out, "feat: b");
+    assert_outcome_contains(&out, "git pull");
 }
 
 // ============================================================================
@@ -390,7 +300,7 @@ fn e2e_reconcile_runs_post_merge_hooks_and_cleanup() {
     let _ = wt_bin();
 
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
     // Project config: a post-merge hook that drops a sentinel (absolute path so
     // the destination-worktree cwd is irrelevant).
@@ -445,7 +355,7 @@ fn e2e_reconcile_runs_post_merge_hooks_and_cleanup() {
 fn e2e_reconcile_local_ahead_preserves_late_commit() {
     require_gh_auth();
     let sandbox = SandboxRepo::new();
-    let env = E2eEnv::new(&sandbox, "remote-squash");
+    let env = E2eEnv::new(&sandbox);
 
     let wt_path = make_feature_worktree(&sandbox, "feat/late-commit");
     commit_in(&wt_path, "a.txt", "a\n", "feat: a");

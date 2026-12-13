@@ -152,12 +152,32 @@ impl GitRemoteUrl {
         self.host.to_ascii_lowercase().contains("github")
     }
 
+    /// Check if this URL points to github.com itself (not GitHub Enterprise).
+    ///
+    /// Stricter than [`is_github`](Self::is_github), which is a substring match
+    /// that also admits Enterprise hosts and SSH aliases. The host is compared
+    /// case-insensitively after dropping `user[:password]@` credentials and a
+    /// `:port`, so `https://user@github.com/o/r` matches while
+    /// `https://github.com@evil.example/o/r` does not.
+    pub fn is_github_com(&self) -> bool {
+        let host = self.host.rsplit('@').next().unwrap_or(&self.host);
+        let host = host.split(':').next().unwrap_or(host);
+        host.eq_ignore_ascii_case("github.com")
+    }
+
     /// Check if this URL points to a GitLab host.
     ///
     /// Matches gitlab.com and self-hosted GitLab instances (e.g., gitlab.example.com).
     pub fn is_gitlab(&self) -> bool {
         self.host.to_ascii_lowercase().contains("gitlab")
     }
+}
+
+/// Whether `url` is a remote URL on github.com (https, `git@github.com:` or
+/// `ssh://`). `false` for GitHub Enterprise, SSH aliases, local paths and
+/// anything that does not parse.
+pub fn is_github_com_url(url: &str) -> bool {
+    GitRemoteUrl::parse(url).is_some_and(|u| u.is_github_com())
 }
 
 /// Extract owner and repository name from a git remote URL.
@@ -168,6 +188,41 @@ pub fn parse_owner_repo(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_com_urls_are_detected() {
+        for url in [
+            "https://github.com/o/r",
+            "https://github.com/o/r.git",
+            "http://github.com/o/r.git",
+            "https://user@github.com/o/r.git",
+            "https://user:token@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "ssh://git@github.com:22/o/r.git",
+            "https://GitHub.COM/o/r.git",
+            "  git@github.com:o/r.git\n",
+        ] {
+            assert!(is_github_com_url(url), "{url} should be github.com");
+        }
+    }
+
+    #[test]
+    fn non_github_com_urls_are_rejected() {
+        for url in [
+            "https://github.acme.com/o/r.git",
+            "git@github-personal:o/r.git",
+            "https://gitlab.com/o/r.git",
+            "https://github.com.evil.example/o/r.git",
+            "https://github.com@evil.example/o/r.git",
+            "https://notgithub.com/o/r.git",
+            "/local/path/origin.git",
+            "file:///local/path/origin.git",
+            "",
+        ] {
+            assert!(!is_github_com_url(url), "{url} should not be github.com");
+        }
+    }
 
     #[test]
     fn test_https_urls() {
