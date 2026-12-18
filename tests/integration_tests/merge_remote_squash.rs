@@ -24,6 +24,10 @@
 //!    fast-forward push), never by a rewrite; a conflict stops cleanly.
 //! 10. The base check reads what it just fetched, even when `remote.origin.fetch`
 //!     omits the target.
+//! 11. The PR title/body and the squash-merge message come from the branch's own
+//!     commits measured against `origin/<target>`, never a stale local target; a
+//!     single non-merge commit passes its own subject and body explicitly, and a
+//!     merge commit that brought the target in is not counted.
 //!
 //! The mock `gh` publishes the squash it reports to origin's target as a side
 //! effect of the merge PUT, as GitHub does, and the squash commit exists nowhere
@@ -58,8 +62,8 @@ struct Scenario {
 
 /// Responses of the mock `gh` that tests vary.
 struct MockGh {
-    /// Open PR number returned by `gh pr list`.
-    pr: u32,
+    /// Open PR number returned by `gh pr list`; `None` means no PR is open.
+    pr: Option<u32>,
     /// `gh auth status`.
     auth: MockResponse,
     /// The `wt/pre-merge` commit status POST.
@@ -74,7 +78,7 @@ struct MockGh {
 impl Default for MockGh {
     fn default() -> Self {
         Self {
-            pr: 17,
+            pr: Some(17),
             auth: MockResponse::exit(0),
             post: MockResponse::exit(0),
             put: MockResponse::exit(1),
@@ -113,7 +117,10 @@ fall through to the real gh)"
         MockConfig::new("gh")
             .version("gh version 2.0.0 (mock)")
             .command("auth", gh.auth)
-            .command("pr list", MockResponse::output(&format!("{}\n", gh.pr)))
+            .command(
+                "pr list",
+                MockResponse::output(&gh.pr.map_or("\n".to_string(), |pr| format!("{pr}\n"))),
+            )
             .command("pr close", MockResponse::exit(0))
             .command(
                 "pr create",
@@ -603,7 +610,7 @@ fn delete_of_already_gone_branch_is_tolerated(repo: TestRepo) {
 fn put_timeout_on_pr_1409_is_not_reported_as_head_moved(repo: TestRepo) {
     let s = scenario(repo);
     s.mock_gh_with(MockGh {
-        pr: 1409,
+        pr: Some(1409),
         put: MockResponse::exit(1).with_stderr(
             "Put \"https://api.github.com/repos/o/repo-409/pulls/1409/merge\": context \
 deadline exceeded (Client.Timeout exceeded while awaiting headers)",
@@ -1406,6 +1413,10 @@ fn pushed_branch_gets_the_moved_target_merged_in_and_fast_forward_pushed(repo: T
     );
     let put = s.put_call().expect("PUT recorded");
     assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+    assert!(
+        put.contains(&"commit_title=commit A".to_string()),
+        "the merge commit does not replace the branch's own subject: {put:?}"
+    );
     assert!(posted_on(&s.status_posts()[0], &head), "{:?}", s.calls());
 }
 
@@ -1528,4 +1539,107 @@ fn ruleset_requiring_the_status_after_skipped_gates_says_they_were_skipped(repo:
     assert!(s.call_with("POST").is_none(), "no status was posted");
     assert!(err.contains("gates were skipped"), "{err}");
     assert!(!err.contains("rejected the one wt posted"), "{err}");
+}
+
+/// brw-op70c6: local `main` is stale (it lacks an earlier PR that origin has) and
+/// the branch's single commit sits on top of that earlier PR. The PR title/body
+/// and the squash-merge message must be the branch's own commit, not a summary
+/// of the earlier PR measured against the stale local target.
+#[rstest]
+fn single_commit_on_a_stale_local_target_keeps_its_own_message(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    s.repo.commit_in_worktree(
+        s.repo.root_path(),
+        "m2.txt",
+        "m2",
+        "feat(merge): earlier PR",
+    );
+    s.repo.run_git(&["push", "origin", "main"]);
+    let moved = s.git(&["rev-parse", "origin/main"]);
+    s.repo.run_git_in(
+        &s.wt,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "chore(fleet-config): own subject",
+            "-m",
+            "own body line",
+        ],
+    );
+    s.repo.run_git_in(&s.wt, &["rebase", "main"]);
+    s.repo.run_git(&["reset", "--hard", "HEAD~1"]);
+    let feature = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let squash = s.squash_onto(&moved, &feature);
+    s.mock_gh_with(MockGh {
+        pr: None,
+        put: MockResponse::output(&squash),
+        ..MockGh::default()
+    });
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let subject = "chore(fleet-config): own subject";
+    let create = s.call_with("create").expect("pr create ran");
+    assert!(create.contains(&subject.to_string()), "{create:?}");
+    assert!(create.contains(&"own body line".to_string()), "{create:?}");
+    let put = s.put_call().expect("PUT recorded");
+    assert!(put.contains(&format!("commit_title={subject}")), "{put:?}");
+    assert!(
+        put.contains(&"commit_message=own body line".to_string()),
+        "{put:?}"
+    );
+    for arg in create.iter().chain(put.iter()) {
+        assert!(!arg.contains("earlier PR"), "{arg}");
+        assert!(!arg.contains("Squash commits from"), "{arg}");
+    }
+}
+
+/// brw-op70c6 F1: a single commit whose subject paragraph is wrapped over two
+/// lines. The PR title and the squash commit title are git's `%s` (the folded
+/// subject), and the body is exactly `%b`, not the wrapped continuation.
+#[rstest]
+fn single_commit_with_a_wrapped_subject_paragraph_uses_git_subject_and_body(repo: TestRepo) {
+    let s = github_scenario(repo, "", false);
+    s.repo.run_git_in(
+        &s.wt,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "fix foo\nbar continuation\n\nthe body line",
+        ],
+    );
+    let subject = s.git_in_wt(&["log", "-1", "--format=%s"]);
+    let body = s.git_in_wt(&["log", "-1", "--format=%b"]);
+    assert_eq!(subject, "fix foo bar continuation");
+    assert_eq!(body, "the body line");
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    s.mock_gh_with(MockGh {
+        pr: None,
+        put: MockResponse::output(&squash),
+        ..MockGh::default()
+    });
+
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let create = s.call_with("create").expect("pr create ran");
+    let title_at = create
+        .iter()
+        .position(|a| a == "--title")
+        .expect("--title passed");
+    assert_eq!(create[title_at + 1], subject, "{create:?}");
+    let body_at = create
+        .iter()
+        .position(|a| a == "--body")
+        .expect("--body passed");
+    assert_eq!(create[body_at + 1], body, "{create:?}");
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+    assert!(put.contains(&format!("commit_title={subject}")), "{put:?}");
+    assert!(put.contains(&format!("commit_message={body}")), "{put:?}");
 }

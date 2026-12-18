@@ -213,21 +213,6 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
         false // No dirty changes or --no-commit
     };
 
-    // Publishing: generate the squash commit MESSAGE (no history rewrite) to
-    // hand to the provider's squash-merge, so the final commit keeps the LLM
-    // summary even though we no longer squash locally. Computed after any dirty
-    // changes are committed above so the full range is captured.
-    let squash_message = if publish {
-        provider_squash_message(
-            repo,
-            &current_branch,
-            &target_branch,
-            &resolved.commit_generation,
-        )?
-    } else {
-        None
-    };
-
     // Squash commits if enabled - track whether squashing occurred
     let squashed = if squash_enabled {
         matches!(
@@ -319,6 +304,17 @@ ruleset requiring it will refuse the merge"
             break None;
         }
         if origin_target_is_current(repo, &target_branch)? {
+            // The message becomes the PR title/body and the provider's squash
+            // commit message. It is generated here, once, because only now is
+            // origin/<target> fetched and contained in HEAD: measured against the
+            // local target (possibly stale) it would also summarize every commit
+            // that landed on origin since, which is not this branch's work.
+            let squash_message = provider_squash_message(
+                repo,
+                &current_branch,
+                &target_branch,
+                &resolved.commit_generation,
+            )?;
             break Some(reconcile_and_push(
                 repo,
                 &current_branch,
@@ -621,37 +617,60 @@ fn rebase_onto_origin_target(target_branch: &str, rebase_allowed: bool) -> anyho
     Ok(())
 }
 
-/// BRW-GMDDRC: generate the squash commit message for the provider's squash-merge
-/// on the publish path, WITHOUT rewriting local history (the provider does
-/// the actual squash). Returns `None` when there is nothing to squash (≤1 commit
-/// ahead of target), in which case the provider falls back to the PR title.
+/// BRW-GMDDRC: the message for the provider's squash-merge on the publish path,
+/// WITHOUT rewriting local history (the provider does the actual squash).
+///
+/// The range is the branch's own commits against `origin/<target>`; merge commits
+/// (a target brought in by `merge_origin_target`) are not counted or listed.
+/// - No non-merge commit: `None` (the provider falls back to the PR title).
+/// - One: that commit's own subject (`%s`) and body (`%b`), passed explicitly so
+///   neither the PR text nor the squash commit depends on HEAD, which may be a
+///   merge commit.
+/// - Several: an LLM-generated message.
 fn provider_squash_message(
     repo: &Repository,
     current_branch: &str,
     target_branch: &str,
     commit_generation: &worktrunk::config::CommitGenerationConfig,
 ) -> anyhow::Result<Option<String>> {
-    let Some(merge_base) = repo.merge_base("HEAD", target_branch)? else {
+    let remote_target = format!("origin/{target_branch}");
+    let Some(merge_base) = repo.merge_base("HEAD", &remote_target)? else {
         return Ok(None);
     };
-    if repo.count_commits(&merge_base, "HEAD")? <= 1 {
-        return Ok(None); // single commit: its own subject is the squash message
+    let range = format!("{merge_base}..HEAD");
+    let shas = repo.run_command(&["rev-list", "--no-merges", &range])?;
+    let mut shas = shas.lines();
+    let (Some(only), None) = (shas.next(), shas.next()) else {
+        let subjects = repo.run_command(&["log", "--no-merges", "--format=%s", &range])?;
+        let subjects: Vec<String> = subjects.lines().map(String::from).collect();
+        if subjects.is_empty() {
+            return Ok(None);
+        }
+        let repo_root = repo.current_worktree().root()?;
+        let repo_name = repo_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo");
+        let message = crate::llm::generate_squash_message(
+            target_branch,
+            &merge_base,
+            &subjects,
+            current_branch,
+            repo_name,
+            commit_generation,
+        )?;
+        return Ok(Some(message));
+    };
+    // Subject from %s (git folds a wrapped subject paragraph onto one line) and
+    // body from %b, so the first line is exactly the subject whatever the raw
+    // message's line breaks.
+    let subject = repo.run_command(&["log", "-1", "--no-show-signature", "--format=%s", only])?;
+    let body = repo.run_command(&["log", "-1", "--no-show-signature", "--format=%b", only])?;
+    let (subject, body) = (subject.trim(), body.trim());
+    if body.is_empty() {
+        return Ok(Some(subject.to_string()));
     }
-    let subjects = repo.commit_subjects(&format!("{merge_base}..HEAD"))?;
-    let repo_root = repo.current_worktree().root()?;
-    let repo_name = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo");
-    let message = crate::llm::generate_squash_message(
-        target_branch,
-        &merge_base,
-        &subjects,
-        current_branch,
-        repo_name,
-        commit_generation,
-    )?;
-    Ok(Some(message))
+    Ok(Some(format!("{subject}\n\n{body}")))
 }
 
 /// Extract the squashed PR number from a successful `ReconcileOutcome`
