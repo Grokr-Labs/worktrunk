@@ -286,6 +286,8 @@ mod tests {
     }
 
     #[test]
+    // The test exists to call Clone on a Copy type; removing the clone would test nothing.
+    #[allow(clippy::clone_on_copy)]
     fn test_merge_operations_clone() {
         let ops = MergeOperations {
             committed: true,

@@ -98,14 +98,13 @@ impl GitRemoteUrl {
             let host = host_with_port.split(':').next().unwrap_or(host_with_port);
             let (namespace, repo) = split_namespace_repo(path)?;
             (host, namespace, repo)
-        } else if let Some(rest) = url.strip_prefix("git@") {
+        } else {
             // git@github.com:owner/repo.git
             // git@gitlab.com:group/subgroup/repo.git
+            let rest = url.strip_prefix("git@")?;
             let (host, path) = rest.split_once(':')?;
             let (namespace, repo) = split_namespace_repo(path)?;
             (host, namespace, repo)
-        } else {
-            return None;
         };
 
         // Validate non-empty host
