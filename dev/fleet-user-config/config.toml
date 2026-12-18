@@ -9,24 +9,23 @@ command = "MAX_THINKING_TOKENS=0 claude -p --no-session-persistence --model=haik
 # config itself) in the WT brainwrap project.
 
 # pwm-os — built-in remote reconciliation during merge, replacing the former
-# project-level push + pr pre-merge hooks. `remote-squash` delegates divergence
-# handling to GitHub (no force-push; main gets one clean squash commit).
+# project-level push + pr pre-merge hooks. wt publishes through GitHub: it pushes
+# the branch, opens or reuses a PR and squash-merges it (no force-push; main gets
+# one clean squash commit). It stops and asks to pull if origin's branch holds
+# commits the local branch lacks.
 [projects."github.com/Grokr-Labs/pwm-os".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
 
 # Novulis-PSA (Novulis delivery platform) — same remote reconciliation as pwm-os.
 [projects."github.com/JonathanWorks/Novulis-PSA".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
 
 # MovaLab fork (reference and dev data target for Novulis-PSA) — same reconciliation.
 # Without this block `wt merge` advanced only the local main and commits stayed unpublished.
 [projects."github.com/JonathanWorks/MovaLab".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
 
 # worktrunk fork — same v0.38 reconciliation path. Agent sessions already get
@@ -35,7 +34,6 @@ auto_open_pr_if_missing = true
 # of the removed legacy [post-merge].sync (BRW-9HNIR4).
 [projects."github.com/Grokr-Labs/worktrunk".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
 
 # brAInwrap — same reconciliation path. Builds, tests and merges run on grunkle
@@ -43,11 +41,9 @@ auto_open_pr_if_missing = true
 # this block `wt merge` advanced only grunkle's local main.
 [projects."github.com/JonathanWorks/brainwrap".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
 
 # kisscut (Cricut StickerPix control, private until first release) — same reconciliation path.
 [projects."github.com/JonathanWorks/kisscut".merge]
 push_to_origin = true
-on_diverged_remote = "remote-squash"
 auto_open_pr_if_missing = true
