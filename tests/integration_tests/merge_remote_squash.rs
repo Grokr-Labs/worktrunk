@@ -28,6 +28,8 @@
 //!     commits measured against `origin/<target>`, never a stale local target; a
 //!     single non-merge commit passes its own subject and body explicitly, and a
 //!     merge commit that brought the target in is not counted.
+//! 13. A published merge still runs project post-merge hooks (BRW-XZZCYC): the
+//!     provider squash-merge is not a reason to return early before them.
 //!
 //! 12. A re-run after the target advanced skips only the project gates that
 //!     declare their paths (`[pre-merge-paths]`) when no brought-in path matches
@@ -48,7 +50,7 @@
 use crate::common::{
     TestRepo,
     mock_commands::{MockConfig, MockResponse},
-    repo, workspace_bin,
+    repo, wait_for_file_content, workspace_bin,
 };
 use rstest::rstest;
 use std::path::{Path, PathBuf};
@@ -797,6 +799,56 @@ fn human_github_origin_publishes_by_default(repo: TestRepo) {
     assert!(s.origin_has("feature"), "branch pushed");
     let put = s.put_call().expect("PUT recorded");
     assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+}
+
+/// Offline equivalent of `e2e_reconcile_runs_post_merge_hooks_and_cleanup`
+/// (BRW-XZZCYC): the provider squash-merge is not a reason to return before the
+/// project's post-merge hooks run.
+#[rstest]
+fn published_merge_runs_the_project_post_merge_hook(repo: TestRepo) {
+    let mut repo = repo;
+    repo.setup_remote("main");
+    // Committed on main before the feature worktree exists, so origin's target
+    // does not move under the base check and every worktree the hook could be
+    // loaded from carries the hook.
+    let sentinel = repo.home_path().join("post-merge-ran.txt");
+    repo.write_project_config(&format!(
+        "[post-merge]\nsentinel = \"echo 'merged {{{{ branch }}}} to {{{{ target }}}}' > '{}'\"\n",
+        sentinel.display()
+    ));
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-q", "-m", "post-merge hook"]);
+    repo.run_git(&["push", "-q", "origin", "main"]);
+    let s = github_scenario_on(repo, "");
+
+    let head = s.git_in_wt(&["rev-parse", "HEAD"]);
+    let tree = s.git_in_wt(&["rev-parse", "HEAD^{tree}"]);
+    let squash = s.seed_squash_commit(&tree);
+    s.mock_gh(MockResponse::output(&squash));
+
+    // `merge_gated` never passes `--no-hooks`, so the hooks run; `--yes` approves
+    // the project command. `--no-remove` keeps the background worktree removal
+    // away from the hook: cleanup is covered by
+    // `success_without_no_remove_starts_worktree_removal`.
+    let out = s.merge_gated(&[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("FirstPush"), "{}", stderr(&out));
+    let put = s.put_call().expect("PUT recorded");
+    assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+    assert_eq!(
+        s.origin_main(),
+        squash,
+        "the merge PUT published the squash"
+    );
+
+    // post-merge runs in the background, after wt has exited.
+    wait_for_file_content(&sentinel);
+    let written = std::fs::read_to_string(&sentinel).unwrap();
+    assert!(
+        written.contains("merged feature to main"),
+        "the hook saw the branch and target vars: {written}"
+    );
 }
 
 #[rstest]
