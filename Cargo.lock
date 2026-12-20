@@ -3147,6 +3147,7 @@ dependencies = [
  "env_logger",
  "etcetera",
  "fs2",
+ "globset",
  "home",
  "humantime",
  "ignore",

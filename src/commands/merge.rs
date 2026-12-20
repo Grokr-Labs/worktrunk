@@ -10,8 +10,9 @@ use super::command_executor::FailureStrategy;
 use super::commit::CommitOptions;
 use super::context::CommandEnv;
 use super::hooks::{
-    count_hook_commands, execute_hook, prepare_background_hooks, spawn_hook_pipeline,
+    HookSource, execute_hook_selected, prepare_background_hooks, spawn_hook_pipeline,
 };
+use super::merge_regate::GateLedger;
 use super::project_config::{ApprovableCommand, collect_commands_for_hooks};
 use super::repository_ext::{
     RepositoryCliExt, check_not_default_branch, compute_integration_reason, is_primary_worktree,
@@ -276,6 +277,14 @@ ruleset requiring it will refuse the merge"
             )
         );
     }
+    let mut ledger = None;
+    if verify {
+        let (loaded, warnings) = GateLedger::load(repo)?;
+        for warning in warnings {
+            eprintln!("{}", warning_message(warning));
+        }
+        ledger = Some(loaded);
+    }
     if publish && !origin_target_is_current(repo, &target_branch)? {
         rebased |= bring_in_origin_target(repo, &current_branch, &target_branch, rebase)?;
     }
@@ -292,13 +301,31 @@ ruleset requiring it will refuse the merge"
         if publish {
             ensure_no_foreign_commits(repo, &current_branch)?;
         }
-        if verify {
-            let gates = run_pre_merge_gates(
+        if let Some(ledger) = ledger.as_mut() {
+            // The base is read before the gates: a gate may fetch, and a base read
+            // after would under-report what the next pass brought in.
+            let base = if publish {
+                gated_base(repo, &target_branch)
+            } else {
+                None
+            };
+            let head = repo.run_command(&["rev-parse", "HEAD"])?;
+            let head = head.trim();
+            let plan = ledger.plan(repo, base.as_deref(), head);
+            if let Some(summary) = plan.summary() {
+                eprintln!("{}", info_message(summary));
+            }
+            let ran = run_pre_merge_gates(
                 &env.context(yes),
                 &target_branch,
                 target_wt_path_str.as_deref(),
+                &|source, name| plan.keeps(source, name),
             )?;
-            gated = Some(GatedHead::at_head(repo, gates)?);
+            let gated_head = GatedHead::at_head(repo, ran)?.with_carried(plan.skipped_count());
+            // Record the head the gates ran on, not the one after them: a gate may
+            // commit, and the next pass must see that commit as a change.
+            ledger.record(&plan, base.as_deref(), head);
+            gated = Some(gated_head);
         }
         if !publish {
             break None;
@@ -501,25 +528,41 @@ origin/{target_branch} settles."
 /// How many times the pre-merge gates may run while the target keeps moving.
 const MAX_BASE_ATTEMPTS: u32 = 3;
 
-/// Run the pre-merge gates in the feature worktree; returns how many commands ran.
+/// Run the pre-merge gates in the feature worktree that `keep` accepts; returns
+/// how many commands ran.
 fn run_pre_merge_gates(
     ctx: &CommandContext,
     target_branch: &str,
     target_worktree_path: Option<&str>,
+    keep: &dyn Fn(HookSource, Option<&str>) -> bool,
 ) -> anyhow::Result<usize> {
     let mut extra: Vec<(&str, &str)> = vec![("target", target_branch)];
     if let Some(p) = target_worktree_path {
         extra.push(("target_worktree_path", p));
     }
-    execute_hook(
+    execute_hook_selected(
         ctx,
         HookType::PreMerge,
         &extra,
         FailureStrategy::FailFast,
-        &[],
         crate::output::pre_hook_display_path(ctx.worktree_path),
-    )?;
-    count_hook_commands(ctx, HookType::PreMerge)
+        keep,
+    )
+}
+
+/// The `origin/<target>` commit HEAD contains, or `None` when it cannot be
+/// established. `None` makes the next pass re-run every gate.
+fn gated_base(repo: &Repository, target_branch: &str) -> Option<String> {
+    let remote_target = format!("refs/remotes/origin/{target_branch}");
+    let base = repo
+        .run_command(&["rev-parse", "--verify", "-q", &remote_target])
+        .ok()?
+        .trim()
+        .to_string();
+    let contained = repo
+        .run_command_check(&["merge-base", "--is-ancestor", &base, "HEAD"])
+        .ok()?;
+    contained.then_some(base)
 }
 
 /// Fetch `origin/<target>` and report whether HEAD already contains it.

@@ -103,16 +103,23 @@ fn filter_step_by_name(
         return Some(step);
     }
 
-    let matches = |cmd: &PreparedCommand| {
+    retain_commands(step, |cmd| {
         cmd.name
             .as_deref()
             .is_some_and(|n| filter_names.contains(&n))
-    };
+    })
+}
 
+/// Keep the commands of a step for which `keep` is true. Returns `None` if none
+/// remain. A `Concurrent` group reduced to one command collapses to `Single`.
+fn retain_commands(
+    step: PreparedStep,
+    keep: impl Fn(&PreparedCommand) -> bool,
+) -> Option<PreparedStep> {
     match step {
-        PreparedStep::Single(cmd) => matches(&cmd).then_some(PreparedStep::Single(cmd)),
+        PreparedStep::Single(cmd) => keep(&cmd).then_some(PreparedStep::Single(cmd)),
         PreparedStep::Concurrent(cmds) => {
-            let mut kept: Vec<_> = cmds.into_iter().filter(matches).collect();
+            let mut kept: Vec<_> = cmds.into_iter().filter(|cmd| keep(cmd)).collect();
             match kept.len() {
                 0 => None,
                 1 => Some(PreparedStep::Single(kept.pop().unwrap())),
@@ -495,6 +502,15 @@ pub fn run_hook_with_filter(
         project_config,
     )?;
 
+    run_sourced_steps_foreground(ctx, sourced_steps, failure_strategy)
+}
+
+/// Run prepared hook steps in the foreground, serially.
+fn run_sourced_steps_foreground(
+    ctx: &CommandContext,
+    sourced_steps: Vec<SourcedStep>,
+    failure_strategy: FailureStrategy,
+) -> anyhow::Result<()> {
     if sourced_steps.is_empty() {
         return Ok(());
     }
@@ -541,23 +557,6 @@ pub(crate) fn lookup_hook_configs<'a>(
     )
 }
 
-/// Number of commands `execute_hook` would run for `hook_type` (user and project
-/// hooks combined, with no name filter).
-pub(crate) fn count_hook_commands(
-    ctx: &CommandContext,
-    hook_type: HookType,
-) -> anyhow::Result<usize> {
-    let project_config = ctx.repo.load_project_config()?;
-    let user_hooks = ctx.config.hooks(ctx.project_id().as_deref());
-    let (user_config, proj_config) =
-        lookup_hook_configs(&user_hooks, project_config.as_ref(), hook_type);
-    Ok([user_config, proj_config]
-        .into_iter()
-        .flatten()
-        .map(|config| config.commands().count())
-        .sum())
-}
-
 /// Run a hook type with automatic config lookup.
 ///
 /// This is a convenience wrapper that:
@@ -593,6 +592,50 @@ pub fn execute_hook(
         failure_strategy,
     )
     .map_err(worktrunk::git::add_hook_skip_hint)
+}
+
+/// Like [`execute_hook`] with no name filter, but runs only the commands `keep`
+/// accepts, and returns how many ran.
+///
+/// `keep` sees each command's source and name. It is a per-command predicate, not
+/// a name filter: a name filter drops unnamed commands and errors when nothing
+/// matches, so it cannot express "skip these, run everything else".
+pub(crate) fn execute_hook_selected(
+    ctx: &CommandContext,
+    hook_type: HookType,
+    extra_vars: &[(&str, &str)],
+    failure_strategy: FailureStrategy,
+    display_path: Option<&Path>,
+    keep: &dyn Fn(HookSource, Option<&str>) -> bool,
+) -> anyhow::Result<usize> {
+    let project_config = ctx.repo.load_project_config()?;
+    let user_hooks = ctx.config.hooks(ctx.project_id().as_deref());
+    let (user_config, proj_config) =
+        lookup_hook_configs(&user_hooks, project_config.as_ref(), hook_type);
+
+    let prepared = prepare_sourced_steps(
+        ctx,
+        HookCommandSpec {
+            user_config,
+            project_config: proj_config,
+            hook_type,
+            extra_vars,
+            name_filters: &[],
+            display_path,
+        },
+    )?;
+    let selected: Vec<SourcedStep> = prepared
+        .into_iter()
+        .filter_map(|sourced| {
+            let source = sourced.source;
+            let step = retain_commands(sourced.step, |cmd| keep(source, cmd.name.as_deref()))?;
+            Some(SourcedStep { step, ..sourced })
+        })
+        .collect();
+    let ran = count_sourced_commands(&selected);
+    run_sourced_steps_foreground(ctx, selected, failure_strategy)
+        .map_err(worktrunk::git::add_hook_skip_hint)?;
+    Ok(ran)
 }
 
 /// Prepare background hooks with automatic config lookup.

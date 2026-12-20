@@ -12,6 +12,18 @@
 # post-start = "npm run dev"
 # pre-merge = "npm test"
 #
+# ## Pre-merge gate paths
+#
+# When `origin/<target>` advances while the pre-merge gates run, `wt merge` brings it in and runs the gates again. A named project gate that declares the paths it depends on is skipped on that re-run when none of the newly brought-in paths match; the gate already passed on a head that differs only in paths it does not read. Paths are globs relative to the repository root (`*` stays within a directory, `**` crosses directories), and a glob also matches everything under a directory it names, so `"worker"` covers `"worker/**"`. A rename counts as a change to both its old and new path.
+#
+# [[pre-merge]]
+# worker-test = "npm test --prefix worker"
+#
+# [pre-merge-paths]
+# worker-test = ["worker/**", "lib/services.toml"]
+#
+# A gate with no entry, an unnamed gate, a user-config gate, and a gate whose name is shared by more than one project gate always re-run. Every gate re-runs when the incoming commits change `.config/wt.toml`. The first run of every `wt merge` runs every gate. An empty list, an invalid glob, an absolute path, a `..` component or a leading `!` or `:` stops `wt merge` before any gate runs. An entry naming no gate draws a warning and is ignored.
+#
 # ## Dev server URL
 #
 # URL column in `wt list` (dimmed when port not listening):

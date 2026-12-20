@@ -129,8 +129,11 @@ pub struct GatedHead {
     pub commit: String,
     /// Tree of [`GatedHead::commit`].
     pub tree: String,
-    /// How many gate commands ran.
+    /// How many gate commands ran on [`GatedHead::commit`].
     pub gates: usize,
+    /// How many gate commands were not re-run because the paths the target
+    /// advanced by cannot affect them (they passed on an earlier head).
+    pub carried: usize,
 }
 
 impl GatedHead {
@@ -140,7 +143,14 @@ impl GatedHead {
             commit: head_sha(repo)?,
             tree: rev_parse(repo, "HEAD^{tree}")?,
             gates,
+            carried: 0,
         })
+    }
+
+    /// Record that `carried` gate command(s) were skipped as unaffected.
+    pub fn with_carried(mut self, carried: usize) -> Self {
+        self.carried = carried;
+        self
     }
 }
 
@@ -461,7 +471,7 @@ fn land_pr(repo: &Repository, req: &LandRequest<'_>) -> anyhow::Result<()> {
     )?;
     if let Some(gated) = req.gated {
         ensure_tree_is_gated(repo, req.head, gated)?;
-        post_premerge_status(repo, req.head, gated.gates)?;
+        post_premerge_status(repo, req.head, gated)?;
     }
     let squash_sha = squash_merge_pr_via_api(
         repo,
@@ -892,8 +902,13 @@ in your wt config."
 }
 
 /// Description for the `wt/pre-merge` status, within GitHub's 140-character limit.
-fn premerge_status_description(gates: usize) -> String {
-    let description = format!("wt pre-merge: {gates} gate(s) passed locally");
+fn premerge_status_description(gates: usize, carried: usize) -> String {
+    let mut description = format!("wt pre-merge: {gates} gate(s) passed locally");
+    if carried > 0 {
+        description.push_str(&format!(
+            ", {carried} carried from an earlier head (unaffected)"
+        ));
+    }
     description
         .chars()
         .take(STATUS_DESCRIPTION_MAX_CHARS)
@@ -922,10 +937,13 @@ current branch.",
 /// passed on that exact head and before the squash-merge, so a ruleset requiring
 /// the context admits the merge. A failure is an error: merging without the
 /// status would be refused by that ruleset anyway, and a silent skip would hide it.
-fn post_premerge_status(repo: &Repository, sha: &str, gates: usize) -> anyhow::Result<()> {
+fn post_premerge_status(repo: &Repository, sha: &str, gated: &GatedHead) -> anyhow::Result<()> {
     let path = format!("repos/:owner/:repo/statuses/{sha}");
     let context = format!("context={PREMERGE_STATUS_CONTEXT}");
-    let description = format!("description={}", premerge_status_description(gates));
+    let description = format!(
+        "description={}",
+        premerge_status_description(gated.gates, gated.carried)
+    );
     gh(
         repo,
         &[
@@ -1788,10 +1806,17 @@ context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
 
     #[test]
     fn premerge_status_description_counts_gates_within_limit() {
-        let d = premerge_status_description(3);
+        let d = premerge_status_description(3, 0);
         assert!(d.contains('3'), "{d}");
+        assert!(!d.contains("carried"), "{d}");
         assert!(d.chars().count() <= STATUS_DESCRIPTION_MAX_CHARS, "{d}");
-        let huge = premerge_status_description(usize::MAX);
+        let carried = premerge_status_description(1, 2);
+        assert!(
+            carried.starts_with("wt pre-merge: 1 gate(s) passed locally"),
+            "{carried}"
+        );
+        assert!(carried.contains("2 carried"), "{carried}");
+        let huge = premerge_status_description(usize::MAX, usize::MAX);
         assert!(huge.chars().count() <= STATUS_DESCRIPTION_MAX_CHARS);
     }
 
