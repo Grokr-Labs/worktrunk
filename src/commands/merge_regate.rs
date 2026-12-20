@@ -663,14 +663,7 @@ mod tests {
             .current_dir(dir);
         // An inherited repository-selecting variable would redirect the
         // fixture's commits into the caller's repository.
-        for var in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
+        for var in worktrunk::shell_exec::INHERITED_GIT_REPO_ENV_VARS {
             cmd = cmd.env_remove(var);
         }
         let out = cmd.run().unwrap();
@@ -681,6 +674,9 @@ mod tests {
     /// A repository with one commit per `(path, content)` entry; returns the
     /// repository handle and each commit id in order.
     fn repo_with_commits(files: &[&str]) -> (tempfile::TempDir, Repository, Vec<String>) {
+        // `Repository::at` below runs git through `Cmd`, which would re-apply an
+        // inherited `GIT_DIR` (e.g. when run from a git hook).
+        worktrunk::testing::isolate_git_env();
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
         let mut commits = Vec::new();

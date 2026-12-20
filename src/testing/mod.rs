@@ -427,6 +427,17 @@ pub fn configure_cli_command(cmd: &mut Command) {
     }
 }
 
+/// Stop spawned git commands from inheriting repo-selecting `GIT_*` variables.
+///
+/// A test binary run from a git hook inherits `GIT_DIR=.git` and friends.
+/// Production [`Cmd`] re-applies them (so `wt` in a hook keeps targeting the
+/// hook's repository), which would send a fixture's git commands to the outer
+/// repository. Every fixture constructor calls this first. Process-wide and
+/// one-way; see [`crate::shell_exec::ignore_inherited_git_env`].
+pub fn isolate_git_env() {
+    crate::shell_exec::ignore_inherited_git_env();
+}
+
 /// Configure a git command with isolated environment for testing.
 ///
 /// Sets environment variables for:
@@ -439,6 +450,9 @@ pub fn configure_cli_command(cmd: &mut Command) {
 /// * `cmd` - The git Command to configure
 /// * `git_config_path` - Path to git config file (use `/dev/null` or `NULL_DEVICE` for none)
 pub fn configure_git_cmd(cmd: &mut Command, git_config_path: &Path) {
+    for var in crate::shell_exec::INHERITED_GIT_REPO_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.env("GIT_CONFIG_GLOBAL", git_config_path);
     cmd.env("GIT_CONFIG_SYSTEM", NULL_DEVICE);
     cmd.env("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z");
@@ -709,6 +723,7 @@ impl TestRepo {
     /// Also sets up mock gh/glab commands that appear authenticated to prevent
     /// CI status hints from appearing in test output.
     pub fn standard() -> Self {
+        isolate_git_env();
         let temp_dir = TempDir::new().unwrap();
 
         // Copy from standard fixture (includes worktrees and remote)
@@ -754,6 +769,7 @@ impl TestRepo {
     /// Use for tests that need multiple repos in a shared directory
     /// (e.g., sibling worktrees, multi-repo recovery tests).
     pub fn at(path: &Path) -> Self {
+        isolate_git_env();
         std::fs::create_dir_all(path).unwrap();
 
         let config_dir = TempDir::new().unwrap();
@@ -804,6 +820,7 @@ impl TestRepo {
     /// arguments, and returns a `TestRepo` with no commits and no identity
     /// in local config. Callers add identity or other setup as needed.
     fn init_repo(git_args: &[&str]) -> Self {
+        isolate_git_env();
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().join("repo");
         std::fs::create_dir(&root).unwrap();
@@ -1994,6 +2011,7 @@ impl BareRepoTest {
     /// to be created as subdirectories (e.g., `repo/main`, `repo/feature`).
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        isolate_git_env();
         let temp_dir = tempfile::TempDir::new().unwrap();
         // Bare repo without .git suffix - worktrees go inside as subdirectories
         let bare_repo_path = temp_dir.path().join("repo");
@@ -2159,6 +2177,7 @@ pub fn make_snapshot_cmd(
 /// # Returns
 /// The common git directory path
 pub fn resolve_git_common_dir(worktree_path: &Path) -> PathBuf {
+    isolate_git_env();
     let repo = Repository::at(worktree_path).unwrap();
     repo.git_common_dir().to_path_buf()
 }
@@ -2521,6 +2540,129 @@ fn is_leap_year(year: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Env var carrying the fixture constructor a child test process checks.
+    const ISOLATION_CHILD_ENV: &str = "WT_TEST_FIXTURE_ISOLATION_CHILD";
+
+    /// Fixture constructors that must isolate git env before their first git call.
+    const ISOLATING_CONSTRUCTORS: &[&str] = &[
+        "TestRepo::new",
+        "TestRepo::bare",
+        "TestRepo::empty",
+        "TestRepo::standard",
+        "TestRepo::at",
+        "BareRepoTest::new",
+        "resolve_git_common_dir",
+    ];
+
+    /// Assert git, run through `Cmd` in `dir`, selects the repository at `dir`
+    /// rather than the inherited `GIT_DIR`: its canonical absolute git dir is
+    /// `dir` itself for a bare repository, otherwise lies under `dir`.
+    fn assert_git_selects_repo_at(dir: &Path, bare: bool) {
+        let out = Cmd::new("git")
+            .args(["rev-parse", "--absolute-git-dir"])
+            .current_dir(dir)
+            .run()
+            .unwrap();
+        assert!(out.status.success(), "git ignored {dir:?}: {out:?}");
+        let git_dir = canonicalize(Path::new(String::from_utf8_lossy(&out.stdout).trim())).unwrap();
+        let root = canonicalize(dir).unwrap();
+        if bare {
+            assert_eq!(git_dir, root, "bare git dir is not the fixture dir");
+        } else {
+            assert!(
+                git_dir.starts_with(&root),
+                "git dir {git_dir:?} lies outside fixture {root:?}"
+            );
+        }
+    }
+
+    /// Assert the inherited selector paths were never created: a fixture git
+    /// command that honored them would `git init` into them.
+    fn assert_bogus_selectors_untouched(git_dir: &Path, work_tree: &Path) {
+        assert!(
+            !git_dir.exists(),
+            "inherited GIT_DIR {git_dir:?} was created"
+        );
+        assert!(
+            !work_tree.exists(),
+            "inherited GIT_WORK_TREE {work_tree:?} was created"
+        );
+    }
+
+    /// Runs only inside the child process spawned by
+    /// `test_fixture_constructors_isolate_inherited_git_env`; a no-op otherwise.
+    /// The child inherits a bogus `GIT_DIR`, and the isolation flag is
+    /// process-wide and one-way, hence a fresh process per constructor.
+    #[test]
+    fn isolation_child_constructs_fixture() {
+        let Ok(constructor) = std::env::var(ISOLATION_CHILD_ENV) else {
+            return;
+        };
+        let bogus_git_dir =
+            PathBuf::from(std::env::var_os("GIT_DIR").expect("child lacks GIT_DIR"));
+        let bogus_work_tree =
+            PathBuf::from(std::env::var_os("GIT_WORK_TREE").expect("child lacks GIT_WORK_TREE"));
+        match constructor.as_str() {
+            "TestRepo::new" => assert_git_selects_repo_at(TestRepo::new().root_path(), false),
+            "TestRepo::bare" => assert_git_selects_repo_at(TestRepo::bare().root_path(), true),
+            "TestRepo::empty" => assert_git_selects_repo_at(TestRepo::empty().root_path(), false),
+            "TestRepo::standard" => {
+                assert_git_selects_repo_at(TestRepo::standard().root_path(), false)
+            }
+            "TestRepo::at" => {
+                let dir = TempDir::new().unwrap();
+                let repo = TestRepo::at(&dir.path().join("repo"));
+                assert_git_selects_repo_at(repo.root_path(), false);
+            }
+            "BareRepoTest::new" => {
+                assert_git_selects_repo_at(BareRepoTest::new().bare_repo_path(), true)
+            }
+            "resolve_git_common_dir" => {
+                let dir = TempDir::new().unwrap();
+                let mut init = Command::new("git");
+                init.args(["init", "-q"]).arg(dir.path());
+                configure_git_cmd(&mut init, Path::new(NULL_DEVICE));
+                assert!(init.status().unwrap().success());
+                let common_dir = resolve_git_common_dir(dir.path());
+                assert!(
+                    common_dir.starts_with(canonicalize(dir.path()).unwrap()),
+                    "common dir {common_dir:?} lies outside the fixture"
+                );
+                assert_git_selects_repo_at(dir.path(), false);
+            }
+            other => panic!("unknown constructor {other}"),
+        }
+        assert_bogus_selectors_untouched(&bogus_git_dir, &bogus_work_tree);
+    }
+
+    #[test]
+    fn test_fixture_constructors_isolate_inherited_git_env() {
+        let exe = std::env::current_exe().unwrap();
+        for constructor in ISOLATING_CONSTRUCTORS {
+            // Bogus selector under a tempdir: without isolation git acts on it.
+            let scratch = TempDir::new().unwrap();
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "testing::tests::isolation_child_constructs_fixture",
+                ])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(ISOLATION_CHILD_ENV, constructor)
+                .env("GIT_DIR", scratch.path().join("no-such-git-dir"))
+                .env("GIT_WORK_TREE", scratch.path().join("no-such-work-tree"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{constructor}:\n{stdout}\n{stderr}");
+            // Entered, not filtered away: libtest reports the one test it ran.
+            assert!(
+                stdout.contains("1 passed"),
+                "{constructor} never ran:\n{stdout}"
+            );
+        }
+    }
 
     #[test]
     fn test_unix_to_iso8601() {

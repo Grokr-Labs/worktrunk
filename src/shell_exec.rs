@@ -13,6 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use wait_timeout::ChildExt;
@@ -29,19 +30,36 @@ static CMD_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 /// absolute paths regardless of each subsequent child command's `current_dir`.
 static STARTUP_CWD: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// `GIT_*` environment variables that name paths used by git for repository
-/// discovery and I/O. When git invokes shell aliases (`alias.x = "!cmd"`) it
-/// may set some of these to *relative* paths (e.g. `GIT_DIR=.git`), which
-/// then resolve against whatever `current_dir` a child process happens to
-/// run in — not the directory where `wt` was invoked. Normalizing them to
-/// absolute paths keeps git's alias context without breaking discovery.
-const INHERITED_GIT_PATH_VARS: &[&str] = &[
+/// Every `GIT_*` variable that makes git ignore the directory it runs in and
+/// operate on a repository the caller names instead. Git exports these to
+/// hooks and aliases, so a test binary launched from a hook inherits them.
+///
+/// The single source for both policies in this module: production
+/// absolutizes the path-valued entries (all but `INHERITED_GIT_REPO_VARS_NOT_PATHS`),
+/// test isolation removes every entry.
+pub const INHERITED_GIT_REPO_ENV_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
+
+/// Entries of [`INHERITED_GIT_REPO_ENV_VARS`] that are NOT a single path, so
+/// production leaves them untouched instead of absolutizing them (the
+/// alternates variable is a `:`-separated list). Every other entry is a path
+/// variable. When git invokes shell aliases (`alias.x = "!cmd"`) it may set
+/// the path variables to *relative* values (e.g. `GIT_DIR=.git`), which then
+/// resolve against whatever `current_dir` a child process happens to run in
+/// rather than the directory where `wt` was invoked; normalizing them to
+/// absolute paths keeps git's alias context without breaking discovery.
+const INHERITED_GIT_REPO_VARS_NOT_PATHS: &[&str] = &["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+
+/// Whether `var` is a path-valued repo variable that production absolutizes.
+fn is_inherited_git_path_var(var: &str) -> bool {
+    !INHERITED_GIT_REPO_VARS_NOT_PATHS.contains(&var)
+}
 
 /// Record the current working directory at `wt` startup so relative `GIT_*`
 /// path variables inherited from a parent process can later be resolved to
@@ -71,7 +89,10 @@ where
     F: Fn(&str) -> Option<OsString>,
 {
     let mut overrides = Vec::new();
-    for var in INHERITED_GIT_PATH_VARS {
+    for var in INHERITED_GIT_REPO_ENV_VARS
+        .iter()
+        .filter(|var| is_inherited_git_path_var(var))
+    {
         let Some(value) = lookup(var) else {
             continue;
         };
@@ -100,6 +121,52 @@ fn inherited_git_env_overrides() -> &'static [(&'static str, OsString)] {
         };
         compute_git_env_overrides(cwd, |var| std::env::var_os(var))
     })
+}
+
+/// When set, spawned git commands drop the inherited repo-selecting `GIT_*`
+/// variables instead of absolutizing them. Test-only; see
+/// [`ignore_inherited_git_env`].
+static IGNORE_INHERITED_GIT_ENV: AtomicBool = AtomicBool::new(false);
+
+/// Test support: make every later [`Cmd`] (and every raw command passed to
+/// [`apply_git_env_isolation`]) drop the inherited repo-selecting `GIT_*`
+/// variables in [`INHERITED_GIT_REPO_ENV_VARS`].
+///
+/// Production keeps them on purpose: `wt` run from a git hook or alias must
+/// keep targeting the repository git selected (issue #1914). Fixtures that
+/// open their own repository need the opposite, or a test binary run from a
+/// hook (`GIT_DIR=.git`) would aim its fixture git commands at the outer
+/// repository. One-way: nothing clears the flag. The shipped binary never
+/// calls this.
+#[doc(hidden)]
+pub fn ignore_inherited_git_env() {
+    IGNORE_INHERITED_GIT_ENV.store(true, Ordering::Relaxed);
+}
+
+/// Pure core of the inherited-git-env policy: remove every repo-selecting
+/// variable when `ignore` is set, otherwise shadow relative ones with absolute
+/// paths (see [`inherited_git_env_overrides`]).
+fn apply_inherited_git_env(cmd: &mut Command, ignore: bool) {
+    if ignore {
+        for var in INHERITED_GIT_REPO_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        return;
+    }
+    for (key, val) in inherited_git_env_overrides() {
+        cmd.env(key, val);
+    }
+}
+
+/// Apply the inherited-git-env isolation requested by
+/// [`ignore_inherited_git_env`] to a raw [`Command`] that bypasses [`Cmd`].
+/// A no-op unless that switch was thrown. Call before any explicit `.env()`
+/// so an explicit value still wins.
+#[doc(hidden)]
+pub fn apply_git_env_isolation(cmd: &mut Command) {
+    if IGNORE_INHERITED_GIT_ENV.load(Ordering::Relaxed) {
+        apply_inherited_git_env(cmd, true);
+    }
 }
 
 /// Default concurrent external commands. Tuned to avoid hitting OS limits
@@ -693,9 +760,8 @@ impl Cmd {
         // `GIT_DIR=.git` git sets for shell aliases) to absolute paths
         // resolved against the startup cwd, so they don't re-resolve against
         // the child's `current_dir`. See issue #1914.
-        for (key, val) in inherited_git_env_overrides() {
-            cmd.env(key, val);
-        }
+        // When a test fixture asked for isolation, remove them instead.
+        apply_inherited_git_env(cmd, IGNORE_INHERITED_GIT_ENV.load(Ordering::Relaxed));
 
         for (key, val) in &self.envs {
             cmd.env(key, val);
@@ -1377,10 +1443,109 @@ mod tests {
     }
 
     #[test]
+    fn test_compute_git_env_overrides_leaves_alternate_object_dirs_inherited() {
+        // A ':'-separated list is not a path; absolutizing it as one would
+        // fuse its entries into a single bogus directory.
+        let base = std::env::temp_dir().join("wt-test-startup-cwd");
+        let env: std::collections::HashMap<&str, OsString> = [
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsString::from("a:b")),
+            ("GIT_DIR", OsString::from(".git")),
+        ]
+        .into_iter()
+        .collect();
+
+        let overrides = compute_git_env_overrides(&base, |var| env.get(var).cloned());
+
+        // GIT_DIR proves the lookup ran and relative values are rewritten.
+        let vars: Vec<&str> = overrides.iter().map(|(var, _)| *var).collect();
+        assert_eq!(vars, ["GIT_DIR"]);
+    }
+
+    #[test]
     fn test_compute_git_env_overrides_all_unset() {
         let base_buf = std::env::temp_dir().join("wt-test-startup-cwd");
         let overrides = compute_git_env_overrides(base_buf.as_path(), |_| None);
         assert!(overrides.is_empty());
+    }
+
+    fn explicit_env(cmd: &Command, key: &str) -> Option<Option<OsString>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, v)| v.map(OsStr::to_os_string))
+    }
+
+    #[test]
+    fn test_apply_inherited_git_env_ignore_removes_every_repo_var() {
+        let mut cmd = Command::new("git");
+        apply_inherited_git_env(&mut cmd, true);
+        for var in INHERITED_GIT_REPO_ENV_VARS {
+            assert_eq!(explicit_env(&cmd, var), Some(None), "{var} not removed");
+        }
+    }
+
+    #[test]
+    fn test_apply_inherited_git_env_ignore_yields_to_explicit_env() {
+        // Production sites set GIT_INDEX_FILE to a temp index; that must survive.
+        let mut cmd = Command::new("git");
+        apply_inherited_git_env(&mut cmd, true);
+        cmd.env("GIT_INDEX_FILE", "temp-index");
+        assert_eq!(
+            explicit_env(&cmd, "GIT_INDEX_FILE"),
+            Some(Some(OsString::from("temp-index")))
+        );
+    }
+
+    #[test]
+    fn test_apply_inherited_git_env_default_removes_nothing() {
+        let mut cmd = Command::new("git");
+        apply_inherited_git_env(&mut cmd, false);
+        let removed = cmd.get_envs().filter(|(_, v)| v.is_none()).count();
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn test_every_repo_env_var_is_absolutized_or_explicitly_exempt() {
+        // Drift guard: a var added to INHERITED_GIT_REPO_ENV_VARS is
+        // absolutized in production unless listed as a non-path exemption.
+        let base = std::env::temp_dir().join("wt-test-startup-cwd");
+        let overrides = compute_git_env_overrides(&base, |_| Some(OsString::from("rel")));
+        let mut covered: Vec<&str> = overrides.iter().map(|(var, _)| *var).collect();
+        covered.extend(INHERITED_GIT_REPO_VARS_NOT_PATHS);
+        covered.sort_unstable();
+        let mut all = INHERITED_GIT_REPO_ENV_VARS.to_vec();
+        all.sort_unstable();
+        assert_eq!(covered, all);
+        for var in INHERITED_GIT_REPO_VARS_NOT_PATHS {
+            assert!(
+                INHERITED_GIT_REPO_ENV_VARS.contains(var),
+                "{var} exempted but not a repo var"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_git_env_isolation_removes_every_repo_var_once_enabled() {
+        // Flag-on wiring: the raw-Command entry point must mark every
+        // inherited repo variable removed. The flag is process-wide and
+        // one-way; every fixture in this test binary sets it anyway.
+        ignore_inherited_git_env();
+        let mut cmd = Command::new("git");
+        apply_git_env_isolation(&mut cmd);
+        for var in INHERITED_GIT_REPO_ENV_VARS {
+            assert_eq!(explicit_env(&cmd, var), Some(None), "{var} not removed");
+        }
+    }
+
+    #[test]
+    fn test_cmd_common_settings_drop_inherited_repo_vars_once_enabled() {
+        // Flag-on wiring through `Cmd`: nothing inherited (not even an
+        // absolutized GIT_DIR) may be set on the spawned command.
+        ignore_inherited_git_env();
+        let mut cmd = Command::new("git");
+        Cmd::new("git").apply_common_settings(&mut cmd);
+        for var in INHERITED_GIT_REPO_ENV_VARS {
+            assert_eq!(explicit_env(&cmd, var), Some(None), "{var} not removed");
+        }
     }
 
     #[test]

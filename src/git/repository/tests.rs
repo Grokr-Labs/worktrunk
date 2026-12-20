@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 use super::super::{DefaultBranchName, WorktreeInfo, finalize_worktree};
+use super::{delayed_stream_command, fsmonitor_start_command};
+use crate::shell_exec::{INHERITED_GIT_REPO_ENV_VARS, ignore_inherited_git_env};
 
 #[test]
 fn test_parse_worktree_list() {
@@ -427,4 +429,37 @@ fn extract_failed_command_from_other_error() {
     let (output, cmd) = super::Repository::extract_failed_command(&err);
     assert_eq!(output, "some other error");
     assert!(cmd.is_none());
+}
+
+/// Variables the command marks as removed from the child's environment.
+fn removed_env_vars(cmd: &std::process::Command) -> Vec<String> {
+    cmd.get_envs()
+        .filter(|(_, value)| value.is_none())
+        .map(|(key, _)| key.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Both raw-`Command` spawn sites bypass `Cmd`, so each must apply the
+/// test-fixture git env isolation itself. The flag is process-wide and
+/// one-way; every fixture in this test binary sets it anyway.
+#[test]
+fn test_raw_git_commands_apply_env_isolation_once_enabled() {
+    ignore_inherited_git_env();
+    let dir = std::env::temp_dir();
+    let commands = [
+        ("fsmonitor_start_command", fsmonitor_start_command(&dir)),
+        (
+            "delayed_stream_command",
+            delayed_stream_command(&dir, &["status"]),
+        ),
+    ];
+    for (name, cmd) in commands {
+        let removed = removed_env_vars(&cmd);
+        for var in INHERITED_GIT_REPO_ENV_VARS {
+            assert!(
+                removed.iter().any(|r| r == var),
+                "{name}: {var} not removed"
+            );
+        }
+    }
 }
