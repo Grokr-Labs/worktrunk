@@ -782,14 +782,7 @@ impl Repository {
     /// waiting for EOF that never comes.
     pub fn start_fsmonitor_daemon_at(&self, path: &Path) {
         log::debug!("$ git fsmonitor--daemon start [{}]", path.display());
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(["fsmonitor--daemon", "start"])
-            .current_dir(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::shell_exec::scrub_directive_env_vars(&mut cmd);
-        let result = cmd.status();
+        let result = fsmonitor_start_command(path).status();
         match result {
             Ok(status) if !status.success() => {
                 log::debug!("fsmonitor daemon start exited {status} (usually fine)");
@@ -952,14 +945,7 @@ impl Repository {
             delay_ms
         );
 
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(args)
-            .current_dir(&self.discovery_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::shell_exec::scrub_directive_env_vars(&mut cmd);
-        let mut child = cmd
+        let mut child = delayed_stream_command(&self.discovery_path, args)
             .spawn()
             .with_context(|| format!("Failed to spawn: {}", cmd_str))?;
 
@@ -1071,6 +1057,33 @@ impl Repository {
             None => (err.to_string(), None),
         }
     }
+}
+
+/// Raw `git fsmonitor--daemon start` command for `path`, with null stdio.
+fn fsmonitor_start_command(path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["fsmonitor--daemon", "start"])
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::shell_exec::apply_git_env_isolation(&mut cmd);
+    crate::shell_exec::scrub_directive_env_vars(&mut cmd);
+    cmd
+}
+
+/// Raw git command for [`Repository::run_command_delayed_stream`], with piped
+/// stdout and stderr.
+fn delayed_stream_command(dir: &Path, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::shell_exec::apply_git_env_isolation(&mut cmd);
+    crate::shell_exec::scrub_directive_env_vars(&mut cmd);
+    cmd
 }
 
 #[cfg(test)]
