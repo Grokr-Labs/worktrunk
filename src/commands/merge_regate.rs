@@ -656,13 +656,24 @@ mod tests {
         assert_eq!(Plan::default().summary(), None);
     }
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let mut cmd = worktrunk::shell_exec::Cmd::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+            .args(args.iter().copied())
+            .current_dir(dir);
+        // An inherited repository-selecting variable would redirect the
+        // fixture's commits into the caller's repository.
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            cmd = cmd.env_remove(var);
+        }
+        let out = cmd.run().unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
