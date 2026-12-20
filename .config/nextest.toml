@@ -18,3 +18,11 @@ success-output = "never"
 
 [profile.default.junit]
 path = "junit.xml"
+
+# brw-w79wjb: test_source_flag_forwards_errors runs `wt --source foo`, which runs
+# `cargo run --bin wt`. Cargo unlinks and relinks target/debug/wt even when nothing
+# changed, so any other test that execs that binary meanwhile fails with ENOENT.
+# Reserving every test thread makes nextest run these cases with nothing else running.
+[[profile.default.overrides]]
+filter = 'test(/test_source_flag_forwards_errors/)'
+threads-required = "num-test-threads"
