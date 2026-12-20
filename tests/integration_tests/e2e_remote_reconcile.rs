@@ -12,6 +12,29 @@
 //! ```
 //! and ensure `gh auth status` is logged in. The fixture deletes its repo on
 //! `Drop` (best-effort).
+//!
+//! ## Offline equivalents (`merge_remote_squash.rs`)
+//!
+//! Every scenario here has an offline counterpart against a local bare origin and
+//! a mock `gh`; those run in CI, these need credentials.
+//!
+//! | live test | offline test |
+//! |---|---|
+//! | `absent_first_push` | `human_github_origin_publishes_by_default` |
+//! | `in_sync_already_pushed` | `in_sync_put_carries_head_sha` |
+//! | `ahead_stops` | `a_commit_pushed_to_origin_before_the_merge_stops_before_the_gates_run` |
+//! | `diverges_stops` | `diverged_origin_stops_before_the_gates_run_and_never_discards_the_commit` |
+//! | `post_merge_hooks_and_cleanup` | `published_merge_runs_the_project_post_merge_hook` and `success_without_no_remove_starts_worktree_removal` |
+//! | `local_ahead_preserves_late_commit` | `local_ahead_put_carries_pushed_head_sha` |
+//!
+//! The mapping is by scenario, not by assertion strength: several of the offline
+//! tests check less than their live counterpart. `human_github_origin_publishes_by_default`
+//! never sees the branch DELETE, `in_sync_put_carries_head_sha` asserts no
+//! `AlreadyPushed` outcome string,
+//! `local_ahead_put_carries_pushed_head_sha` asserts neither `FastForwardPushed`
+//! nor that the late commit's content reached the target, and
+//! `success_without_no_remove_starts_worktree_removal` only sees the removal
+//! being announced, never the worktree being gone.
 
 use crate::common::sandbox_repo::{SandboxRepo, require_gh_auth};
 use crate::common::{wt_bin, wt_command};
