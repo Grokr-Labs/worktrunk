@@ -185,6 +185,25 @@ pub struct ProjectConfig {
     /// ```
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, CommandConfig>,
+
+    /// Paths each named project `pre-merge` gate depends on.
+    ///
+    /// `wt merge` re-runs the gates when `origin/<target>` advances while they
+    /// run. A gate named here is skipped on such a re-run when none of the
+    /// newly brought-in paths match one of its globs. A gate with no entry (or
+    /// an unnamed gate) always re-runs. A glob also matches everything under a
+    /// directory it names, so `"worker"` covers `worker/**`.
+    ///
+    /// ```toml
+    /// [pre-merge-paths]
+    /// worker-test = ["worker/**", "lib/services.toml"]
+    /// ```
+    #[serde(
+        default,
+        rename = "pre-merge-paths",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pre_merge_paths: BTreeMap<String, Vec<String>>,
 }
 
 impl ProjectConfig {
@@ -423,6 +442,34 @@ platform = "github"
         let config = ProjectForgeConfig::default();
         assert!(config.platform.is_none());
         assert!(config.hostname.is_none());
+    }
+
+    #[test]
+    fn test_deserialize_pre_merge_paths() {
+        let contents = r#"
+[[pre-merge]]
+worker-test = "npm test"
+
+[pre-merge-paths]
+worker-test = ["worker/**", "lib/services.toml"]
+"#;
+        let config: ProjectConfig = toml::from_str(contents).unwrap();
+        assert_eq!(
+            config.pre_merge_paths["worker-test"],
+            vec!["worker/**".to_string(), "lib/services.toml".to_string()]
+        );
+        let round_trip: ProjectConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(round_trip, config);
+    }
+
+    #[test]
+    fn test_pre_merge_paths_absent_by_default() {
+        let config: ProjectConfig = toml::from_str(r#"pre-merge = "cargo test""#).unwrap();
+        assert!(config.pre_merge_paths.is_empty());
+        assert!(
+            valid_project_config_keys().contains(&"pre-merge-paths".to_string()),
+            "the key is known, so it draws no unknown-field warning"
+        );
     }
 
     // ============================================================================

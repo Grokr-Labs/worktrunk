@@ -16,6 +16,7 @@ pub(crate) mod hooks;
 pub(crate) mod init;
 pub(crate) mod list;
 pub(crate) mod merge;
+mod merge_regate;
 #[cfg(unix)]
 pub(crate) mod picker;
 pub(crate) mod pipeline_spec;

@@ -188,7 +188,7 @@ stage = "all"      # What to stage before commit: "all", "tracked", or "none"
 
 Most flags are on by default. Set to false to change default behavior.
 
-When `origin` is on github.com (HTTPS or SSH), `wt merge` publishes: it pushes the branch, opens or reuses a PR and has GitHub squash-merge it, bound to the head wt verified. The pre-merge gates run locally, then wt posts a `wt/pre-merge` commit status on the pushed commit so a ruleset can require it. No CI runner gates merges. Publishing needs an authenticated `gh` and fails before pushing without one. If `origin/<target>` has moved, wt brings it in (a merge commit when the branch is already on origin, a rebase otherwise) and re-runs the gates (up to 3 times); wt never folds in commits someone else pushed to the branch: when `origin/<branch>` has a commit your branch lacks (before the gates, or any time before the status is posted), wt stops before posting or merging, lists those commits and asks you to `git pull` and re-run. Between wt's last base check and the merge call the target can still move: enable "Require branches to be up to date before merging" on the ruleset to close that window. `push_to_origin = false` opts out and merges locally; `true` also publishes to a non-github.com origin.
+When `origin` is on github.com (HTTPS or SSH), `wt merge` publishes: it pushes the branch, opens or reuses a PR and has GitHub squash-merge it, bound to the head wt verified. The pre-merge gates run locally, then wt posts a `wt/pre-merge` commit status on the pushed commit so a ruleset can require it. No CI runner gates merges. Publishing needs an authenticated `gh` and fails before pushing without one. If `origin/<target>` has moved, wt brings it in (a merge commit when the branch is already on origin, a rebase otherwise) and re-runs the gates (up to 3 times; a project gate that declares its paths in `[pre-merge-paths]` is skipped on a re-run when none of the newly brought-in paths match, see [project configuration](@/config.md#pre-merge-gate-paths)); wt never folds in commits someone else pushed to the branch: when `origin/<branch>` has a commit your branch lacks (before the gates, or any time before the status is posted), wt stops before posting or merging, lists those commits and asks you to `git pull` and re-run. Between wt's last base check and the merge call the target can still move: enable "Require branches to be up to date before merging" on the ruleset to close that window. `push_to_origin = false` opts out and merges locally; `true` also publishes to a non-github.com origin.
 
 ```toml
 [merge]
@@ -366,6 +366,20 @@ pre-start = "npm ci"
 post-start = "npm run dev"
 pre-merge = "npm test"
 ```
+
+## Pre-merge gate paths
+
+When `origin/<target>` advances while the pre-merge gates run, `wt merge` brings it in and runs the gates again. A named project gate that declares the paths it depends on is skipped on that re-run when none of the newly brought-in paths match; the gate already passed on a head that differs only in paths it does not read. Paths are globs relative to the repository root (`*` stays within a directory, `**` crosses directories), and a glob also matches everything under a directory it names, so `"worker"` covers `"worker/**"`. A rename counts as a change to both its old and new path.
+
+```toml
+[[pre-merge]]
+worker-test = "npm test --prefix worker"
+
+[pre-merge-paths]
+worker-test = ["worker/**", "lib/services.toml"]
+```
+
+A gate with no entry, an unnamed gate, a user-config gate, and a gate whose name is shared by more than one project gate always re-run. Every gate re-runs when the incoming commits change `.config/wt.toml`. The first run of every `wt merge` runs every gate. An empty list, an invalid glob, an absolute path, a `..` component or a leading `!` or `:` stops `wt merge` before any gate runs. An entry naming no gate draws a warning and is ignored.
 
 ## Dev server URL
 

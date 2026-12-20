@@ -29,6 +29,12 @@
 //!     single non-merge commit passes its own subject and body explicitly, and a
 //!     merge commit that brought the target in is not counted.
 //!
+//! 12. A re-run after the target advanced skips only the project gates that
+//!     declare their paths (`[pre-merge-paths]`) when no brought-in path matches
+//!     one; undeclared, unnamed and user gates, renames into or out of a declared
+//!     path and a changed `.config/wt.toml` re-run; a bad declaration fails
+//!     before any gate runs.
+//!
 //! The mock `gh` publishes the squash it reports to origin's target as a side
 //! effect of the merge PUT, as GitHub does, and the squash commit exists nowhere
 //! else beforehand: post-merge verification only passes when wt really fetched it.
@@ -1642,4 +1648,456 @@ fn single_commit_with_a_wrapped_subject_paragraph_uses_git_subject_and_body(repo
     assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
     assert!(put.contains(&format!("commit_title={subject}")), "{put:?}");
     assert!(put.contains(&format!("commit_message={body}")), "{put:?}");
+}
+
+// ---- Selective re-gating (BRW-0UJM6D) ----
+
+/// A change a prepared target commit makes.
+enum Change {
+    Write(&'static str, &'static str),
+    Rename(&'static str, &'static str),
+}
+
+/// Shell command that appends a line to gate `name`'s run counter.
+fn count_gate(home: &Path, name: &str) -> String {
+    format!(
+        "echo x >> '{}'",
+        home.join(format!("runs-{name}")).display()
+    )
+}
+
+/// How many times gate `name` ran.
+fn gate_count(home: &Path, name: &str) -> usize {
+    std::fs::read_to_string(home.join(format!("runs-{name}")))
+        .map(|runs| runs.lines().count())
+        .unwrap_or(0)
+}
+
+/// A gate that pushes the `n`-th line of `moves.txt` (a sha) to origin's `main`
+/// on its `n`-th run, standing in for someone landing work while the gates run.
+fn mover_gate_command(home: &Path, scratch: &Path) -> String {
+    let script = home.join("mover.sh");
+    std::fs::write(
+        &script,
+        r#"set -e
+scratch="$1"; counter="$2"; moves="$3"; runs="$4"
+n=$(cat "$counter" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$counter"
+echo x >> "$runs"
+sha=$(sed -n "${n}p" "$moves" 2>/dev/null || true)
+if [ -n "$sha" ]; then git -C "$scratch" push -q origin "$sha:refs/heads/main"; fi
+"#,
+    )
+    .unwrap();
+    format!(
+        "sh '{}' '{}' '{}' '{}' '{}'",
+        script.display(),
+        scratch.display(),
+        home.join("mover-count").display(),
+        home.join("moves.txt").display(),
+        home.join("runs-mover").display()
+    )
+}
+
+/// `[[pre-merge]]` blocks for a mover plus the named gates, one gate per block.
+fn project_config(home: &Path, gates: &[&str], paths: &str) -> String {
+    let scratch = home.join("prepared");
+    let mut toml = format!(
+        "[[pre-merge]]\nmover = \"{}\"\n\n",
+        mover_gate_command(home, &scratch)
+    );
+    for gate in gates {
+        toml.push_str(&format!(
+            "[[pre-merge]]\n{gate} = \"{}\"\n\n",
+            count_gate(home, gate)
+        ));
+    }
+    toml.push_str(paths);
+    toml
+}
+
+/// `github_scenario` whose main already holds `project_toml` as
+/// `.config/wt.toml`, `other/x.txt` and `worker/y.txt`, pushed to origin.
+fn regate_scenario(mut repo: TestRepo, user_config: &str, project_toml: &str) -> Scenario {
+    repo.setup_remote("main");
+    repo.write_project_config(project_toml);
+    std::fs::create_dir_all(repo.root_path().join("other")).unwrap();
+    std::fs::create_dir_all(repo.root_path().join("worker")).unwrap();
+    std::fs::write(repo.root_path().join("other/x.txt"), "x").unwrap();
+    std::fs::write(repo.root_path().join("worker/y.txt"), "y").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-q", "-m", "gates and sources"]);
+    repo.run_git(&["push", "-q", "origin", "main"]);
+    github_scenario_on(repo, user_config)
+}
+
+/// The tail of `github_scenario`, for a repo whose remote is already set up.
+fn github_scenario_on(mut repo: TestRepo, config: &str) -> Scenario {
+    repo.write_test_config(config);
+    let wt = repo.add_worktree_with_commit("feature", "f.txt", "v1", "commit A");
+    let bare = repo.remote_path().expect("bare origin").to_path_buf();
+    repo.run_git(&["config", "remote.origin.url", GITHUB_URL]);
+    repo.run_git(&[
+        "config",
+        &format!("url.{}.insteadOf", bare.display()),
+        GITHUB_URL,
+    ]);
+    repo.setup_mock_gh();
+    let call_log = repo.home_path().join("gh-calls.log");
+    Scenario { repo, wt, call_log }
+}
+
+impl Scenario {
+    /// Prepare one target commit per entry of `moves` on a scratch clone (each on
+    /// top of the previous), make them reachable locally, and tell the mover gate
+    /// to push the `n`-th one on its `n`-th run. Returns the last commit.
+    fn prepare_moves(&self, moves: &[&[Change]]) -> String {
+        let scratch = self.repo.home_path().join("prepared");
+        let origin = self.repo.remote_path().unwrap().to_path_buf();
+        self.repo.run_git(&[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            scratch.to_str().unwrap(),
+        ]);
+        self.repo
+            .run_git_in(&scratch, &["config", "user.email", "t@example.com"]);
+        self.repo
+            .run_git_in(&scratch, &["config", "user.name", "t"]);
+        let mut shas = Vec::new();
+        for (index, changes) in moves.iter().enumerate() {
+            for change in *changes {
+                match change {
+                    Change::Write(path, content) => {
+                        let file = scratch.join(path);
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        let existing = std::fs::read_to_string(&file).unwrap_or_default();
+                        std::fs::write(&file, format!("{existing}{content}")).unwrap();
+                    }
+                    Change::Rename(from, to) => {
+                        std::fs::create_dir_all(scratch.join(to).parent().unwrap()).unwrap();
+                        self.repo.run_git_in(&scratch, &["mv", from, to]);
+                    }
+                }
+            }
+            self.repo.run_git_in(&scratch, &["add", "-A"]);
+            self.repo.run_git_in(
+                &scratch,
+                &["commit", "-q", "-m", &format!("main moved {index}")],
+            );
+            shas.push(self.git(&["-C", scratch.to_str().unwrap(), "rev-parse", "HEAD"]));
+        }
+        self.repo
+            .run_git(&["fetch", "-q", scratch.to_str().unwrap(), "HEAD"]);
+        std::fs::write(
+            self.repo.home_path().join("moves.txt"),
+            shas.iter()
+                .map(|sha| format!("{sha}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        shas.pop().expect("at least one move")
+    }
+
+    /// Mock the merge PUT with the squash of the feature onto `moved`.
+    fn mock_squash_onto(&self, moved: &str) {
+        let feature = self.git_in_wt(&["rev-parse", "HEAD"]);
+        let squash = self.squash_onto(moved, &feature);
+        self.mock_gh(MockResponse::output(&squash));
+    }
+
+    fn runs(&self, gate: &str) -> usize {
+        gate_count(self.repo.home_path(), gate)
+    }
+
+    /// The merge landed the gated head: PUT and status are on the final HEAD.
+    fn assert_landed(&self, out: &Output) {
+        assert!(out.status.success(), "stderr: {}", stderr(out));
+        let head = self.git_in_wt(&["rev-parse", "HEAD"]);
+        let put = self.put_call().expect("PUT recorded");
+        assert_eq!(sha_arg(&put), Some(head.as_str()), "{put:?}");
+        let post = self.call_with("POST").expect("status POST");
+        assert!(
+            post.contains(&format!("repos/:owner/:repo/statuses/{head}")),
+            "status is on the final head: {post:?}"
+        );
+    }
+
+    /// The merge stopped before any gate ran and pushed nothing.
+    fn assert_stopped_before_gates(&self, out: &Output, fragments: &[&str]) {
+        assert!(!out.status.success(), "must fail; stderr: {}", stderr(out));
+        let err = stderr(out);
+        for fragment in fragments {
+            assert!(err.contains(fragment), "missing {fragment:?}: {err}");
+        }
+        for gate in ["mover", "worker", "lint"] {
+            assert_eq!(self.runs(gate), 0, "{gate} ran: {err}");
+        }
+        assert!(!self.origin_has("feature"), "nothing was pushed");
+        assert!(self.call_with("POST").is_none(), "no status posted");
+    }
+}
+
+const WORKER_PATHS: &str = "[pre-merge-paths]\nworker = [\"worker/**\"]\n";
+
+#[rstest]
+fn docs_only_advance_skips_the_declared_gate_and_lands(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["lint", "worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("mover"), 2, "the gates ran twice: {}", stderr(&out));
+    assert_eq!(s.runs("worker"), 1, "worker was skipped on the re-run");
+    assert_eq!(s.runs("lint"), 2, "an undeclared gate re-runs");
+    assert!(
+        stderr(&out).contains("skipping worker"),
+        "names the skipped gate: {}",
+        stderr(&out)
+    );
+    let post = s.call_with("POST").expect("status POST");
+    assert!(
+        post.iter().any(|arg| arg.contains("1 carried")),
+        "the status says a gate was carried: {post:?}"
+    );
+}
+
+#[rstest]
+fn declared_path_advance_reruns_the_gate(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("worker/a.txt", "a")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+}
+
+#[rstest]
+fn unnamed_gate_always_reruns(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let toml = format!(
+        "pre-merge = [\n  \"{}\",\n  \"{}\",\n  {{ worker = \"{}\" }},\n]\n\n{WORKER_PATHS}",
+        mover_gate_command(&home, &home.join("prepared")),
+        count_gate(&home, "unnamed"),
+        count_gate(&home, "worker"),
+    );
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("unnamed"), 2, "{}", stderr(&out));
+    assert_eq!(s.runs("worker"), 1, "{}", stderr(&out));
+}
+
+/// A gate that commits `worker/fmt.txt` to the feature branch on its first run,
+/// as a formatter that commits its fixes would.
+fn committing_gate(home: &Path) -> String {
+    let script = home.join("fmt.sh");
+    std::fs::write(
+        &script,
+        r#"set -e
+marker="$1"
+if [ ! -f "$marker" ]; then
+  mkdir -p worker
+  echo fmt > worker/fmt.txt
+  git add worker/fmt.txt
+  git -c user.email=t@example.com -c user.name=t commit -q -m "fmt"
+  echo x > "$marker"
+fi
+"#,
+    )
+    .unwrap();
+    format!(
+        "sh '{}' '{}'",
+        script.display(),
+        home.join("fmt-done").display()
+    )
+}
+
+#[rstest]
+fn a_commit_made_by_a_gate_counts_as_a_change_for_the_next_pass(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let paths = format!(
+        "[[pre-merge]]\nfmt = \"{}\"\n\n{WORKER_PATHS}",
+        committing_gate(&home)
+    );
+    let toml = project_config(&home, &["worker"], &paths);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    // The squash GitHub would make includes the gate's commit: make it on the
+    // feature branch for the mock, then drop it so the gate makes it for real.
+    std::fs::create_dir_all(s.wt.join("worker")).unwrap();
+    std::fs::write(s.wt.join("worker/fmt.txt"), "fmt\n").unwrap();
+    s.git_in_wt(&["add", "worker/fmt.txt"]);
+    s.git_in_wt(&[
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "-m",
+        "fmt",
+    ]);
+    s.mock_squash_onto(&moved);
+    s.git_in_wt(&["reset", "-q", "--hard", "HEAD~1"]);
+
+    let out = s.merge_gated(&[]);
+
+    assert_eq!(s.runs("mover"), 2, "the gates ran twice: {}", stderr(&out));
+    assert_eq!(
+        s.runs("worker"),
+        2,
+        "the gate's own commit touched worker/ after worker last ran: {}",
+        stderr(&out)
+    );
+}
+
+#[rstest]
+fn user_gate_sharing_a_declared_name_always_reruns(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let user =
+        gated_config(&count_gate(repo.home_path(), "user-worker")).replace("check", "worker");
+    let s = regate_scenario(repo, &user, &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(
+        s.runs("user-worker"),
+        2,
+        "the user gate re-ran: {}",
+        stderr(&out)
+    );
+    assert_eq!(s.runs("worker"), 1, "the project gate was skipped");
+}
+
+#[rstest]
+fn duplicate_gate_name_always_reruns(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let toml = format!(
+        "[[pre-merge]]\nmover = \"{}\"\n\n[[pre-merge]]\nworker = \"{}\"\n\n\
+[[pre-merge]]\nworker = \"{}\"\n\n{WORKER_PATHS}",
+        mover_gate_command(&home, &home.join("prepared")),
+        count_gate(&home, "worker"),
+        count_gate(&home, "worker"),
+    );
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 4, "both ran twice: {}", stderr(&out));
+}
+
+#[rstest]
+fn rename_into_a_declared_path_reruns_the_gate(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Rename("other/x.txt", "worker/x.txt")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+}
+
+#[rstest]
+fn rename_out_of_a_declared_path_reruns_the_gate(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Rename("worker/y.txt", "other/y.txt")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+}
+
+#[rstest]
+fn project_config_change_reruns_every_gate(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write(".config/wt.toml", "# touched\n")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+}
+
+#[rstest]
+fn chain_of_advances_measures_from_where_the_gate_last_ran(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    // Run 1 lands a docs commit, run 2 a worker commit: the second re-run must
+    // see the worker path even though the gate was skipped on the first.
+    let moved = s.prepare_moves(&[
+        &[Change::Write("docs/readme.md", "docs")],
+        &[Change::Write("worker/a.txt", "a")],
+    ]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("mover"), 3, "three gate passes: {}", stderr(&out));
+    assert_eq!(s.runs("worker"), 2, "skipped on pass 2, ran on pass 3");
+}
+
+#[rstest]
+#[case::empty_list("worker = []", "`worker` is an empty list")]
+#[case::bad_glob("worker = [\"[\"]", "invalid glob `[`")]
+#[case::parent_dir("worker = [\"a/../b\"]", "must not contain `..`")]
+fn invalid_declaration_fails_before_any_gate(
+    repo: TestRepo,
+    #[case] declaration: &str,
+    #[case] message: &str,
+) {
+    let toml = project_config(
+        repo.home_path(),
+        &["worker"],
+        &format!("[pre-merge-paths]\n{declaration}\n"),
+    );
+    let s = regate_scenario(repo, "", &toml);
+    s.mock_gh(MockResponse::exit(1));
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_stopped_before_gates(&out, &["worker", message]);
+}
+
+#[rstest]
+fn declaration_naming_no_gate_warns_and_the_merge_lands(repo: TestRepo) {
+    let toml = project_config(
+        repo.home_path(),
+        &["worker"],
+        "[pre-merge-paths]\nnope = [\"x\"]\n",
+    );
+    let s = regate_scenario(repo, "", &toml);
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert!(stderr(&out).contains("declares `nope`"), "{}", stderr(&out));
+    assert_eq!(s.runs("worker"), 2, "an undeclared gate re-runs");
 }
