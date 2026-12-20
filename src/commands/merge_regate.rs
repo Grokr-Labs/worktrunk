@@ -5,6 +5,13 @@
 //! (`[pre-merge-paths]` in the project config) is skipped on such a re-run when
 //! none of the newly brought-in paths match.
 //!
+//! Declarations are read from the committed `.config/wt.toml` of the
+//! `origin/<target>` commit the gates are checked against, never from the branch:
+//! a branch that edits its own `[pre-merge-paths]` cannot narrow what its own
+//! merge re-runs. A target without the section skips nothing. Gate names and
+//! commands still come from the branch (they decide what runs); signing those
+//! changes is the project's job, not wt's.
+//!
 //! The invariant is that wt never merges a combination whose relevant gates did
 //! not run, so the rule is identity by declaration, never by exclusion: a gate is
 //! skipped only when it is a named project gate, its name is declared exactly
@@ -17,6 +24,7 @@ use std::fmt;
 
 use anyhow::{Context, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
 use worktrunk::git::Repository;
 
 use super::hooks::HookSource;
@@ -346,6 +354,40 @@ impl Plan {
     }
 }
 
+/// The only part of the target's project config that re-gating reads. Other keys
+/// are ignored so an unrelated schema problem on the target cannot block a merge.
+#[derive(Deserialize, Default)]
+struct TargetPaths {
+    #[serde(default, rename = "pre-merge-paths")]
+    pre_merge_paths: BTreeMap<String, Vec<String>>,
+}
+
+/// The `[pre-merge-paths]` table committed at `rev`.
+///
+/// A commit without `.config/wt.toml`, or a config without the section, yields
+/// an empty table: nothing is skippable. A config that exists but cannot be
+/// parsed is an error, never an empty table, so a typo cannot silently turn the
+/// feature off.
+fn read_target_declarations(
+    repo: &Repository,
+    target: &str,
+    rev: &str,
+) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    // Root-relative object spec: works from any linked worktree.
+    let spec = format!("{rev}:{PROJECT_CONFIG_PATH}");
+    if !repo.run_command_check(&["cat-file", "-e", &spec])? {
+        return Ok(BTreeMap::new());
+    }
+    let contents = repo.run_command(&["cat-file", "blob", &spec])?;
+    let parsed: TargetPaths = toml::from_str(&contents).with_context(|| {
+        format!(
+            "[pre-merge-paths] could not be read from origin/{target} ({spec}). Fix \
+{PROJECT_CONFIG_PATH} on the target branch"
+        )
+    })?;
+    Ok(parsed.pre_merge_paths)
+}
+
 /// The commit pair each gate last ran on: (origin target, branch head).
 type RanOn = (String, String);
 
@@ -355,15 +397,22 @@ type RanOn = (String, String);
 /// every gate.
 pub(crate) struct GateLedger {
     paths: GatePaths,
-    /// Names of the project pre-merge gates, in declaration order.
+    /// Names of the project pre-merge gates (`None` for unnamed), in declaration
+    /// order, as the branch defines them.
+    project_gates: Vec<Option<String>>,
+    /// The named ones of `project_gates`.
     gate_names: Vec<String>,
+    /// The target commit `paths` was read from.
+    paths_from: Option<String>,
+    /// Warnings already shown, so a reload does not repeat them.
+    warned: BTreeSet<String>,
     last_ran: BTreeMap<String, RanOn>,
 }
 
 impl GateLedger {
-    /// Read and validate the project's `[pre-merge-paths]`; returns the ledger
-    /// plus warnings for declarations that name no gate.
-    pub(crate) fn load(repo: &Repository) -> anyhow::Result<(Self, Vec<String>)> {
+    /// Read the project's pre-merge gates. Nothing is skippable until
+    /// [`Self::load_declarations`] reads `[pre-merge-paths]` from the target.
+    pub(crate) fn load(repo: &Repository) -> anyhow::Result<Self> {
         let config = repo.load_project_config()?.unwrap_or_default();
         let project_gates: Vec<Option<String>> = config
             .hooks
@@ -372,16 +421,49 @@ impl GateLedger {
             .flat_map(|hook| hook.commands())
             .map(|command| command.name.clone())
             .collect();
-        let (paths, warnings) = GatePaths::load(&config.pre_merge_paths, &project_gates)?;
-        let gate_names = project_gates.into_iter().flatten().collect();
-        Ok((
-            Self {
-                paths,
-                gate_names,
-                last_ran: BTreeMap::new(),
-            },
-            warnings,
-        ))
+        let gate_names = project_gates.iter().flatten().cloned().collect();
+        Ok(Self {
+            paths: GatePaths::default(),
+            project_gates,
+            gate_names,
+            paths_from: None,
+            warned: BTreeSet::new(),
+            last_ran: BTreeMap::new(),
+        })
+    }
+
+    /// Read and validate `[pre-merge-paths]` from the target commit `base`
+    /// (`origin/<target>` as HEAD contains it). `None` clears the table, so
+    /// nothing is skippable. Returns warnings not shown before; a malformed
+    /// table is an error.
+    pub(crate) fn load_declarations(
+        &mut self,
+        repo: &Repository,
+        target: &str,
+        base: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let Some(base) = base else {
+            self.paths = GatePaths::default();
+            self.paths_from = None;
+            return Ok(Vec::new());
+        };
+        if self.paths_from.as_deref() == Some(base) {
+            return Ok(Vec::new());
+        }
+        let declarations = read_target_declarations(repo, target, base)?;
+        let (paths, warnings) =
+            GatePaths::load(&declarations, &self.project_gates).with_context(|| {
+                format!(
+                    "[pre-merge-paths] in origin/{target} ({base}:{PROJECT_CONFIG_PATH}) is \
+invalid. Fix {PROJECT_CONFIG_PATH} on the target branch"
+                )
+            })?;
+        self.paths = paths;
+        self.paths_from = Some(base.to_string());
+        Ok(warnings
+            .into_iter()
+            .filter(|warning| self.warned.insert(warning.clone()))
+            .collect())
     }
 
     /// Plan the pass that is about to run on `head`, with `base` the
@@ -692,10 +774,164 @@ mod tests {
         (dir, repo, commits)
     }
 
+    /// A repository with one commit per entry, each committing `(path, content)`
+    /// pairs; returns the repository handle and each commit id in order.
+    fn repo_with_files(
+        commits: &[&[(&str, &str)]],
+    ) -> (tempfile::TempDir, Repository, Vec<String>) {
+        worktrunk::testing::isolate_git_env();
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        let mut ids = Vec::new();
+        for (index, files) in commits.iter().enumerate() {
+            for (file, content) in *files {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+            }
+            git(dir.path(), &["add", "-A"]);
+            git(
+                dir.path(),
+                &["commit", "-q", "--allow-empty", "-m", &index.to_string()],
+            );
+            ids.push(git(dir.path(), &["rev-parse", "HEAD"]));
+        }
+        let repo = Repository::at(dir.path()).unwrap();
+        (dir, repo, ids)
+    }
+
+    const WORKER_CONFIG: &str = "pre-merge = \"x\"\n\n[pre-merge-paths]\nw = [\"worker/**\"]\n";
+
+    fn gate_ledger(names: &[Option<&str>]) -> GateLedger {
+        GateLedger {
+            paths: GatePaths::default(),
+            project_gates: gates(names),
+            gate_names: names.iter().flatten().map(|n| n.to_string()).collect(),
+            paths_from: None,
+            warned: BTreeSet::new(),
+            last_ran: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn read_target_declarations_reads_the_committed_section() {
+        let (_dir, repo, commits) = repo_with_files(&[&[(PROJECT_CONFIG_PATH, WORKER_CONFIG)]]);
+        let declared = read_target_declarations(&repo, "main", &commits[0]).unwrap();
+        assert_eq!(declared, decls(&[("w", &["worker/**"])]));
+    }
+
+    #[test]
+    fn read_target_declarations_missing_file_or_section_is_empty() {
+        let (_dir, repo, commits) = repo_with_files(&[
+            &[("a.txt", "a")],
+            &[(PROJECT_CONFIG_PATH, "pre-merge = \"x\"\n")],
+        ]);
+        assert!(
+            read_target_declarations(&repo, "main", &commits[0])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_target_declarations(&repo, "main", &commits[1])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn read_target_declarations_syntax_error_is_err() {
+        let (_dir, repo, commits) =
+            repo_with_files(&[&[(PROJECT_CONFIG_PATH, "[pre-merge-paths\n")]]);
+        let err = format!(
+            "{:#}",
+            read_target_declarations(&repo, "main", &commits[0]).unwrap_err()
+        );
+        assert!(err.contains("pre-merge-paths"), "{err}");
+        assert!(err.contains("origin/main"), "{err}");
+    }
+
+    #[test]
+    fn read_target_declarations_non_table_section_is_err() {
+        let (_dir, repo, commits) =
+            repo_with_files(&[&[(PROJECT_CONFIG_PATH, "pre-merge-paths = \"worker\"\n")]]);
+        assert!(read_target_declarations(&repo, "main", &commits[0]).is_err());
+    }
+
+    #[test]
+    fn load_declarations_reads_the_commit_not_the_working_tree() {
+        let (dir, repo, commits) = repo_with_files(&[&[(PROJECT_CONFIG_PATH, WORKER_CONFIG)]]);
+        // An uncommitted narrowing, as a branch edit would be.
+        std::fs::write(
+            dir.path().join(PROJECT_CONFIG_PATH),
+            "[pre-merge-paths]\nw = [\"nothing/**\"]\n",
+        )
+        .unwrap();
+        let mut ledger = gate_ledger(&[Some("w")]);
+        ledger
+            .load_declarations(&repo, "main", Some(&commits[0]))
+            .unwrap();
+        assert!(ledger.paths.matches("w", "worker/a.ts"));
+        assert!(!ledger.paths.matches("w", "nothing/a.ts"));
+    }
+
+    #[test]
+    fn load_declarations_none_clears_and_warnings_are_shown_once() {
+        let config = "[pre-merge-paths]\nnope = [\"x\"]\n";
+        let (_dir, repo, commits) =
+            repo_with_files(&[&[(PROJECT_CONFIG_PATH, config)], &[("a.txt", "a")]]);
+        let mut ledger = gate_ledger(&[Some("w")]);
+        let first = ledger
+            .load_declarations(&repo, "main", Some(&commits[0]))
+            .unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let again = ledger
+            .load_declarations(&repo, "main", Some(&commits[1]))
+            .unwrap();
+        assert!(again.is_empty(), "same warning is not repeated: {again:?}");
+
+        ledger.paths = load(&[("w", &["worker/**"])]);
+        ledger.load_declarations(&repo, "main", None).unwrap();
+        assert!(ledger.paths.declared.is_empty());
+        assert_eq!(ledger.paths_from, None);
+    }
+
+    #[test]
+    fn load_declarations_propagates_an_invalid_table() {
+        let (_dir, repo, commits) =
+            repo_with_files(&[&[(PROJECT_CONFIG_PATH, "[pre-merge-paths]\nw = []\n")]]);
+        let mut ledger = gate_ledger(&[Some("w")]);
+        let err = format!(
+            "{:#}",
+            ledger
+                .load_declarations(&repo, "main", Some(&commits[0]))
+                .unwrap_err()
+        );
+        assert!(err.contains("empty list"), "{err}");
+        assert!(err.contains("origin/main"), "{err}");
+        assert!(err.contains(&commits[0]), "{err}");
+    }
+
+    #[test]
+    fn load_declarations_target_without_a_section_skips_nothing() {
+        let (_dir, repo, commits) = repo_with_files(&[&[(PROJECT_CONFIG_PATH, "x = 1\n")]]);
+        let mut ledger = gate_ledger(&[Some("w")]);
+        ledger
+            .load_declarations(&repo, "main", Some(&commits[0]))
+            .unwrap();
+        let known = known(&["docs/a.md"]);
+        assert_eq!(
+            decide(HookSource::Project, Some("w"), &ledger.paths, &known),
+            Decision::Run(RunReason::Undeclared)
+        );
+    }
+
     fn new_ledger(entries: &[(&str, &[&str])]) -> GateLedger {
         GateLedger {
             paths: load(entries),
+            project_gates: entries.iter().map(|(n, _)| Some(n.to_string())).collect(),
             gate_names: entries.iter().map(|(n, _)| n.to_string()).collect(),
+            paths_from: None,
+            warned: BTreeSet::new(),
             last_ran: BTreeMap::new(),
         }
     }

@@ -194,6 +194,11 @@ pub struct ProjectConfig {
     /// an unnamed gate) always re-runs. A glob also matches everything under a
     /// directory it names, so `"worker"` covers `worker/**`.
     ///
+    /// `wt merge` reads this table from the merge target's committed
+    /// `.config/wt.toml` (`origin/<target>`), never from the branch being
+    /// merged; a target without the section skips nothing, so every gate
+    /// re-runs.
+    ///
     /// ```toml
     /// [pre-merge-paths]
     /// worker-test = ["worker/**", "lib/services.toml"]

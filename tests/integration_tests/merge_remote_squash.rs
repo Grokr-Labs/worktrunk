@@ -33,7 +33,9 @@
 //!     declare their paths (`[pre-merge-paths]`) when no brought-in path matches
 //!     one; undeclared, unnamed and user gates, renames into or out of a declared
 //!     path and a changed `.config/wt.toml` re-run; a bad declaration fails
-//!     before any gate runs.
+//!     before any gate runs. The declarations come from the target's committed
+//!     config, so a branch that narrows, adds or removes the section changes
+//!     nothing for its own merge.
 //!
 //! The mock `gh` publishes the squash it reports to origin's target as a side
 //! effect of the merge PUT, as GitHub does, and the squash commit exists nowhere
@@ -1807,6 +1809,13 @@ impl Scenario {
         self.mock_gh(MockResponse::output(&squash));
     }
 
+    /// Commit `project_toml` as the feature branch's `.config/wt.toml`.
+    fn commit_branch_config(&self, project_toml: &str) {
+        std::fs::write(self.wt.join(".config/wt.toml"), project_toml).unwrap();
+        self.git_in_wt(&["add", ".config/wt.toml"]);
+        self.git_in_wt(&["commit", "-q", "-m", "edit project config"]);
+    }
+
     fn runs(&self, gate: &str) -> usize {
         gate_count(self.repo.home_path(), gate)
     }
@@ -2044,6 +2053,26 @@ fn project_config_change_reruns_every_gate(repo: TestRepo) {
 }
 
 #[rstest]
+fn target_table_broken_mid_merge_fails_on_the_later_pass_before_any_push(repo: TestRepo) {
+    let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    // The target advances while the gates run and its table no longer parses.
+    let moved = s.prepare_moves(&[&[Change::Write(".config/wt.toml", "[pre-merge-paths\n")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    assert!(!out.status.success(), "must fail; stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("origin/main"), "names the target: {err}");
+    assert!(err.contains("pre-merge-paths"), "{err}");
+    assert_eq!(s.runs("mover"), 1, "pass 1 ran, pass 2 never did: {err}");
+    assert_eq!(s.runs("worker"), 1, "{err}");
+    assert!(!s.origin_has("feature"), "nothing was pushed");
+    assert!(s.call_with("POST").is_none(), "no status posted");
+}
+
+#[rstest]
 fn chain_of_advances_measures_from_where_the_gate_last_ran(repo: TestRepo) {
     let toml = project_config(repo.home_path(), &["worker"], WORKER_PATHS);
     let s = regate_scenario(repo, "", &toml);
@@ -2100,4 +2129,62 @@ fn declaration_naming_no_gate_warns_and_the_merge_lands(repo: TestRepo) {
     s.assert_landed(&out);
     assert!(stderr(&out).contains("declares `nope`"), "{}", stderr(&out));
     assert_eq!(s.runs("worker"), 2, "an undeclared gate re-runs");
+}
+
+#[rstest]
+fn branch_narrowing_pre_merge_paths_still_reruns_the_gate(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let toml = project_config(&home, &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    // The branch declares `worker` depends on a path nothing touches; the
+    // target's table says `worker/**`.
+    let narrowed = project_config(
+        &home,
+        &["worker"],
+        "[pre-merge-paths]\nworker = [\"nothing/**\"]\n",
+    );
+    s.commit_branch_config(&narrowed);
+    let moved = s.prepare_moves(&[&[Change::Write("worker/a.txt", "a")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+}
+
+#[rstest]
+fn branch_adding_pre_merge_paths_skips_nothing(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let toml = project_config(&home, &["worker"], "");
+    let s = regate_scenario(repo, "", &toml);
+    s.commit_branch_config(&project_config(&home, &["worker"], WORKER_PATHS));
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 2, "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("skipping worker"),
+        "nothing is skippable: {}",
+        stderr(&out)
+    );
+}
+
+#[rstest]
+fn branch_removing_pre_merge_paths_does_not_disable_the_target_skip(repo: TestRepo) {
+    let home = repo.home_path().to_path_buf();
+    let toml = project_config(&home, &["worker"], WORKER_PATHS);
+    let s = regate_scenario(repo, "", &toml);
+    s.commit_branch_config(&project_config(&home, &["worker"], ""));
+    let moved = s.prepare_moves(&[&[Change::Write("docs/readme.md", "docs")]]);
+    s.mock_squash_onto(&moved);
+
+    let out = s.merge_gated(&[]);
+
+    s.assert_landed(&out);
+    assert_eq!(s.runs("worker"), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("skipping worker"), "{}", stderr(&out));
 }
