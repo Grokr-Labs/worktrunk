@@ -279,11 +279,7 @@ ruleset requiring it will refuse the merge"
     }
     let mut ledger = None;
     if verify {
-        let (loaded, warnings) = GateLedger::load(repo)?;
-        for warning in warnings {
-            eprintln!("{}", warning_message(warning));
-        }
-        ledger = Some(loaded);
+        ledger = Some(GateLedger::load(repo)?);
     }
     if publish && !origin_target_is_current(repo, &target_branch)? {
         rebased |= bring_in_origin_target(repo, &current_branch, &target_branch, rebase)?;
@@ -309,6 +305,12 @@ ruleset requiring it will refuse the merge"
             } else {
                 None
             };
+            // Declarations come from the gated target commit, never the branch;
+            // a malformed table stops the merge before the gates run, or before
+            // anything is pushed when the target changes mid-merge.
+            for warning in ledger.load_declarations(repo, &target_branch, base.as_deref())? {
+                eprintln!("{}", warning_message(warning));
+            }
             let head = repo.run_command(&["rev-parse", "HEAD"])?;
             let head = head.trim();
             let plan = ledger.plan(repo, base.as_deref(), head);
