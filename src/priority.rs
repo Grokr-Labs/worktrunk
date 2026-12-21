@@ -131,7 +131,7 @@ pub fn command(program: impl AsRef<OsStr>, lower: bool) -> Command {
 /// `nice`/`ionice` via `which`) — an empty prefix degrades the work to normal
 /// priority rather than failing inside the detached script. Otherwise
 /// `["/usr/sbin/taskpolicy", "-b"]` on macOS; on Linux,
-/// [`linux_low_priority_argv`] with the one-time `ionice` probe. Joining the
+/// `linux_low_priority_argv` with the one-time `ionice` probe. Joining the
 /// elements with spaces and prefixing the (single-quoted) backgrounded command
 /// applies the policy to that command only — the wrapper shell that runs the
 /// script keeps normal priority. See [`command`] for why a waited-on shell
