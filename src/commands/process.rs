@@ -1,7 +1,6 @@
 use anyhow::Context;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
 use std::process::Command;
 use std::process::Stdio;
 use worktrunk::git::{HookType, Repository};
@@ -133,6 +132,130 @@ fn create_detach_log(
     Ok((log_path, log_file))
 }
 
+/// Test-harness knob for detached spawn priority: when set to `"1"`, internal
+/// detached operations (background removal, trash sweep) run at normal
+/// priority so integration tests polling for their completion are not starved
+/// by the lowered-priority policy (`taskpolicy -b` on macOS, `nice`/`ionice`
+/// on Linux) on loaded hosts. Unset in production: internal ops keep the
+/// lowered priority. Matches the `WORKTRUNK_TEST_*` convention read by
+/// production code paths (see `WORKTRUNK_TEST_SKIP_URL_HEALTH_CHECK`,
+/// `WORKTRUNK_TEST_DELAYED_STREAM_MS`).
+#[cfg(unix)]
+const NORMAL_PRIORITY_ENV: &str = "WORKTRUNK_TEST_NORMAL_PRIORITY";
+
+/// Decide whether a detached spawn runs at lowered priority.
+///
+/// Internal operations (`HookLog::Internal`) run at lowered priority so their
+/// I/O and CPU don't compete with user-visible work; user hooks stay at
+/// normal priority. Reads [`NORMAL_PRIORITY_ENV`] (the test-harness knob)
+/// directly, so the function unit tests exercise is the one on the live
+/// `spawn_detached`/`spawn_detached_exec` path: exactly `"1"` keeps internal
+/// ops at normal priority. The knob only ever raises priority — any other
+/// value (or unset) preserves the default, so there is no accidental opt-out.
+#[cfg(unix)]
+fn internal_op_low_priority(hook_log: &HookLog) -> bool {
+    let knob = std::env::var(NORMAL_PRIORITY_ENV);
+    matches!(hook_log, HookLog::Internal(_)) && knob.ok().as_deref() != Some("1")
+}
+
+/// Build the shell script that [`spawn_detached_unix`] runs in its detached
+/// `sh -c`.
+///
+/// With `context_json`, the JSON is piped to the command's stdin via `printf`
+/// (more portable than `echo` for arbitrary content). The whole command is then
+/// wrapped in braces so `&` backgrounds the entire compound command: without
+/// them, `cmd1 && cmd2; cmd3 &` parses as two statements and only the last
+/// segment is backgrounded, since `;` binds looser than `&`.
+#[cfg(unix)]
+fn detached_shell_script(command: &str, context_json: Option<&str>) -> String {
+    let full_command = match context_json {
+        Some(json) => format!(
+            "printf '%s' {} | {{ {}{} }}",
+            shell_escape::escape(json.into()),
+            command,
+            posix_command_separator(command)
+        ),
+        None => command.to_string(),
+    };
+
+    format!(
+        "{{ {}{} }} &",
+        full_command,
+        posix_command_separator(&full_command)
+    )
+}
+
+/// Build the fully-configured `Command` that [`spawn_detached_unix`] spawns:
+/// `sh -c <shell_cmd>` under the lowered-priority policy when
+/// [`internal_op_low_priority`] says so, output redirected to `log_file`, in
+/// its own process group.
+///
+/// This is the only place the shell spawn path constructs its `Command`, and it
+/// takes the [`HookLog`] rather than a flag, so neither this function nor its
+/// caller can hardcode the priority decision. Tests assert on this exact
+/// `Command` — the one the spawn runs.
+#[cfg(unix)]
+fn detached_shell_spawn(
+    worktree_path: &Path,
+    shell_cmd: &str,
+    log_file: fs::File,
+    hook_log: &HookLog,
+) -> anyhow::Result<Command> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = worktrunk::priority::command("sh", internal_op_low_priority(hook_log));
+    cmd.arg("-c").arg(shell_cmd);
+
+    // Detachment via process_group(0): puts the spawned shell in its own process
+    // group. When the controlling PTY closes, SIGHUP goes to the foreground
+    // process group; being in a different group, the child does not receive it.
+    cmd.current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            log_file
+                .try_clone()
+                .context("Failed to clone log file handle")?,
+        ))
+        .stderr(Stdio::from(log_file))
+        .process_group(0); // New process group, not in PTY's foreground group
+    // Prevent hooks from writing to the directive file
+    worktrunk::shell_exec::scrub_directive_env_vars(&mut cmd);
+    Ok(cmd)
+}
+
+/// Build the fully-configured `Command` that [`spawn_detached_exec_unix`]
+/// spawns: `program` under the lowered-priority policy when
+/// [`internal_op_low_priority`] says so, a stdin pipe for the caller's bytes,
+/// output redirected to `log_file`, in its own process group.
+///
+/// The spawn path's only construction point, taking the [`HookLog`] rather than
+/// a flag. See [`worktrunk::priority`] for the policy rationale.
+#[cfg(unix)]
+fn detached_exec_spawn(
+    worktree_path: &Path,
+    program: &Path,
+    args: &[&str],
+    log_file: fs::File,
+    hook_log: &HookLog,
+) -> anyhow::Result<Command> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = worktrunk::priority::command(program, internal_op_low_priority(hook_log));
+    cmd.args(args)
+        .current_dir(worktree_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(
+            log_file
+                .try_clone()
+                .context("Failed to clone log file handle")?,
+        ))
+        .stderr(Stdio::from(log_file))
+        .process_group(0);
+    // Prevent hooks from writing to the directive file
+    worktrunk::shell_exec::scrub_directive_env_vars(&mut cmd);
+    Ok(cmd)
+}
+
 /// Spawn a detached background process with output redirected to a log file.
 ///
 /// The process will be fully detached from the parent:
@@ -162,8 +285,7 @@ pub fn spawn_detached(
 
     #[cfg(unix)]
     {
-        let low_priority = matches!(hook_log, HookLog::Internal(_));
-        spawn_detached_unix(worktree_path, command, log_file, context_json, low_priority)?;
+        spawn_detached_unix(worktree_path, command, log_file, context_json, hook_log)?;
     }
 
     #[cfg(windows)]
@@ -180,58 +302,13 @@ fn spawn_detached_unix(
     command: &str,
     log_file: fs::File,
     context_json: Option<&str>,
-    low_priority: bool,
+    hook_log: &HookLog,
 ) -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
-
-    // Build the command, optionally piping JSON context to stdin
-    let full_command = match context_json {
-        Some(json) => {
-            // Use printf to pipe JSON to the command's stdin
-            // printf is more portable than echo for arbitrary content
-            // Wrap command in braces to ensure proper grouping with &&, ||, etc.
-            format!(
-                "printf '%s' {} | {{ {}{} }}",
-                shell_escape::escape(json.into()),
-                command,
-                posix_command_separator(command)
-            )
-        }
-        None => command.to_string(),
-    };
-
-    // Wrap in braces so `&` backgrounds the entire compound command.
-    // Without braces, `cmd1 && cmd2; cmd3 &` parses as two statements:
-    // `cmd1 && cmd2` (foreground) then `cmd3 &` (background) — the semicolon
-    // has lower precedence than `&`, so only the last segment is backgrounded.
-    let shell_cmd = format!(
-        "{{ {}{} }} &",
-        full_command,
-        posix_command_separator(&full_command)
-    );
-
-    // Detachment via process_group(0): puts the spawned shell in its own process group.
-    // When the controlling PTY closes, SIGHUP is sent to the foreground process group.
-    // Since our process is in a different group, it doesn't receive the signal.
-    //
-    // For low-priority ops (internal cleanup), wrap the shell via
-    // `worktrunk::priority::command`. The policy is inherited by the backgrounded
-    // command and its grandchildren.
-    let mut cmd = worktrunk::priority::command("sh", low_priority);
-    cmd.arg("-c")
-        .arg(&shell_cmd)
-        .current_dir(worktree_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(
-            log_file
-                .try_clone()
-                .context("Failed to clone log file handle")?,
-        ))
-        .stderr(Stdio::from(log_file))
-        .process_group(0); // New process group, not in PTY's foreground group
-    // Prevent hooks from writing to the directive file
-    worktrunk::shell_exec::scrub_directive_env_vars(&mut cmd);
-    let mut child = cmd.spawn().context("Failed to spawn detached process")?;
+    // Build (priority policy + detachment) in [`detached_shell_spawn`], then run it.
+    let shell_cmd = detached_shell_script(command, context_json);
+    let mut child = detached_shell_spawn(worktree_path, &shell_cmd, log_file, hook_log)?
+        .spawn()
+        .context("Failed to spawn detached process")?;
 
     // Wait for sh to exit (immediate, doesn't block on background command)
     child
@@ -339,14 +416,13 @@ pub fn spawn_detached_exec(
 
     #[cfg(unix)]
     {
-        let low_priority = matches!(hook_log, HookLog::Internal(_));
         spawn_detached_exec_unix(
             worktree_path,
             program,
             args,
             log_file,
             stdin_bytes,
-            low_priority,
+            hook_log,
         )?;
     }
 
@@ -365,25 +441,14 @@ fn spawn_detached_exec_unix(
     args: &[&str],
     log_file: fs::File,
     stdin_bytes: &[u8],
-    low_priority: bool,
+    hook_log: &HookLog,
 ) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
 
-    // See [`worktrunk::priority`] for the priority-lowering rationale.
-    let mut cmd = worktrunk::priority::command(program, low_priority);
-    cmd.args(args)
-        .current_dir(worktree_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(
-            log_file
-                .try_clone()
-                .context("Failed to clone log file handle")?,
-        ))
-        .stderr(Stdio::from(log_file))
-        .process_group(0);
-    worktrunk::shell_exec::scrub_directive_env_vars(&mut cmd);
-    let mut child = cmd.spawn().context("Failed to spawn detached process")?;
+    // Build (priority policy + detachment) in [`detached_exec_spawn`], then run it.
+    let mut child = detached_exec_spawn(worktree_path, program, args, log_file, hook_log)?
+        .spawn()
+        .context("Failed to spawn detached process")?;
 
     if let Some(mut stdin) = child.stdin.take() {
         // Ignore BrokenPipe — child may exit before reading all input.
@@ -868,6 +933,262 @@ mod tests {
             HookLog::internal(InternalOp::TrashSweep).path(log_dir, "wt").to_slash_lossy(),
             @"/repo/.git/wt/logs/wt/internal/trash-sweep.log"
         );
+    }
+
+    /// The test harness must actually set the priority knob this module reads.
+    ///
+    /// [`internal_op_low_priority`] reads the environment directly, so a rename
+    /// or typo on either side — the `STATIC_TEST_ENV_VARS` key or
+    /// `NORMAL_PRIORITY_ENV` — would break the knob end to end while every test
+    /// still passed on an idle host (the background-removal integration tests
+    /// only fail under load). Assert the harness's static env table carries
+    /// this constant's name with the exact value the knob matches.
+    #[cfg(unix)]
+    #[test]
+    fn test_normal_priority_knob_matches_test_harness_env() {
+        let entry = worktrunk::testing::STATIC_TEST_ENV_VARS
+            .iter()
+            .find(|(key, _)| *key == NORMAL_PRIORITY_ENV)
+            .unwrap_or_else(|| {
+                panic!(
+                    "STATIC_TEST_ENV_VARS does not contain {NORMAL_PRIORITY_ENV:?}; the wt \
+                     binaries spawned by tests would run detached internal operations at \
+                     lowered priority and background-removal tests could starve on a loaded host"
+                )
+            });
+        assert_eq!(
+            entry.1, "1",
+            "{NORMAL_PRIORITY_ENV} must be \"1\" for the knob to apply"
+        );
+    }
+
+    /// Drive the detached-spawn priority policy across knob values: both
+    /// [`internal_op_low_priority`] and the [`Command`]s
+    /// [`detached_shell_spawn`]/[`detached_exec_spawn`] build for
+    /// `spawn_detached`/`spawn_detached_exec`.
+    ///
+    /// The crate forbids unsafe code, so this process cannot mutate its own
+    /// environment (`std::env::set_var` is `unsafe` in edition 2024). Run the
+    /// test binary itself as a child process with a controlled environment
+    /// instead, so the tested function and the tested `Command`s are the ones on
+    /// the live path: a regression in the env read, or a spawn path that stops
+    /// using the policy, fails here deterministically, not just as intermittent
+    /// background-removal failures on a loaded host.
+    #[cfg(unix)]
+    #[test]
+    fn test_internal_op_low_priority() {
+        // (case name, knob value); expectations are hardcoded in the child.
+        let cases: &[(&str, Option<&str>)] = &[
+            ("unset", None),
+            ("one", Some("1")),
+            ("zero", Some("0")),
+            ("empty", Some("")),
+            ("word", Some("true")),
+            ("user-hook-knob", Some("1")),
+            ("user-hook-unset", None),
+            // The Commands the spawn paths run; see the child.
+            ("spawn-unset", None),
+            ("spawn-one", Some("1")),
+            ("spawn-zero", Some("0")),
+            ("spawn-user-hook-unset", None),
+            ("spawn-user-hook-knob", Some("1")),
+            // Actually runs the built Commands, production default.
+            ("spawn-runs", None),
+        ];
+        for (case, knob) in cases {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            // `--exact` matches the full test path; a short name would match
+            // nothing and the child would exit 0 having run no tests.
+            cmd.arg("--exact")
+                .arg("commands::process::tests::internal_op_low_priority_child")
+                .arg("--nocapture")
+                .env("KNOB_TEST_CASE", *case)
+                .env_remove(NORMAL_PRIORITY_ENV);
+            if let Some(value) = knob {
+                cmd.env(NORMAL_PRIORITY_ENV, *value);
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "case {case:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // Guard against a filter mismatch making the child vacuously pass.
+            assert!(
+                stdout.contains("1 passed"),
+                "case {case:?}: child ran no test (filter mismatch?): {stdout}"
+            );
+        }
+    }
+
+    /// Child process for [`test_internal_op_low_priority`], run with one
+    /// controlled `NORMAL_PRIORITY_ENV` value per invocation. Expectations are
+    /// hardcoded per case here — not derived from the environment — so the
+    /// driver cannot make the check tautological.
+    #[cfg(unix)]
+    #[test]
+    fn internal_op_low_priority_child() {
+        let Some(case) = std::env::var("KNOB_TEST_CASE").ok() else {
+            // Run directly (full suite): meaningful only under the driver,
+            // which sets the case and the controlled knob value.
+            return;
+        };
+        let remove = HookLog::internal(InternalOp::Remove);
+        let sweep = HookLog::internal(InternalOp::TrashSweep);
+        let user_hook = HookLog::hook(HookSource::User, HookType::PostStart, "server");
+        let worktree = tempfile::tempdir().unwrap();
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+
+        // The exact `Command`s `spawn_detached_unix` and `spawn_detached_exec_unix`
+        // spawn: asserting on these is asserting on the spawn path, not on a
+        // helper it might have stopped calling.
+        let shell_spawn = |log: &HookLog| {
+            detached_shell_spawn(
+                worktree.path(),
+                "{ true; } &",
+                log_file.as_file().try_clone().unwrap(),
+                log,
+            )
+            .unwrap()
+        };
+        let exec_spawn = |log: &HookLog| {
+            detached_exec_spawn(
+                worktree.path(),
+                Path::new("/bin/echo"),
+                &["run-pipeline"],
+                log_file.as_file().try_clone().unwrap(),
+                log,
+            )
+            .unwrap()
+        };
+
+        match case.as_str() {
+            // Production default (knob unset): internal ops run at lowered priority.
+            "unset" => {
+                assert!(internal_op_low_priority(&remove));
+                assert!(internal_op_low_priority(&sweep));
+            }
+            // Test knob: "1" raises internal ops to normal priority.
+            "one" => {
+                assert!(!internal_op_low_priority(&remove));
+                assert!(!internal_op_low_priority(&sweep));
+            }
+            // Any other value keeps the default — the knob only matches "1".
+            "zero" | "empty" | "word" => {
+                assert!(internal_op_low_priority(&remove));
+                assert!(internal_op_low_priority(&sweep));
+            }
+            // User hooks are always normal priority; the knob can't lower them.
+            "user-hook-knob" | "user-hook-unset" => {
+                assert!(!internal_op_low_priority(&user_hook));
+            }
+            // The Commands the spawn paths run. They take the `HookLog` (not a
+            // bool), so a call site cannot hardcode the priority policy, and
+            // asserting here covers a spawn path that stopped using them.
+            "spawn-unset" | "spawn-zero" => {
+                for log in [&remove, &sweep] {
+                    assert_lowered(&shell_spawn(log), &["sh", "-c", "{ true; } &"]);
+                    assert_lowered(&exec_spawn(log), &["/bin/echo", "run-pipeline"]);
+                }
+            }
+            "spawn-one" => {
+                for log in [&remove, &sweep] {
+                    assert_bare(&shell_spawn(log), &["sh", "-c", "{ true; } &"]);
+                    assert_bare(&exec_spawn(log), &["/bin/echo", "run-pipeline"]);
+                }
+            }
+            "spawn-user-hook-unset" | "spawn-user-hook-knob" => {
+                assert_bare(&shell_spawn(&user_hook), &["sh", "-c", "{ true; } &"]);
+                assert_bare(&exec_spawn(&user_hook), &["/bin/echo", "run-pipeline"]);
+            }
+            // The built Commands really run: the wrapper binaries exist, the
+            // child executes and its output lands in the log file.
+            "spawn-runs" => {
+                use std::io::Write;
+                for log in [&remove, &sweep] {
+                    let probe_log = tempfile::NamedTempFile::new().unwrap();
+
+                    let mut child = detached_shell_spawn(
+                        worktree.path(),
+                        "echo probe-shell",
+                        probe_log.as_file().try_clone().unwrap(),
+                        log,
+                    )
+                    .unwrap()
+                    .spawn()
+                    .unwrap();
+                    child.wait().unwrap();
+                    let logged = fs::read_to_string(probe_log.path()).unwrap();
+                    assert!(
+                        logged.contains("probe-shell"),
+                        "shell spawn wrote nothing to the log: {logged:?}"
+                    );
+
+                    let mut child = detached_exec_spawn(
+                        worktree.path(),
+                        Path::new("/bin/echo"),
+                        &["probe-exec"],
+                        probe_log.as_file().try_clone().unwrap(),
+                        log,
+                    )
+                    .unwrap()
+                    .spawn()
+                    .unwrap();
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(b"");
+                    }
+                    child.wait().unwrap();
+                    let logged = fs::read_to_string(probe_log.path()).unwrap();
+                    assert!(
+                        logged.contains("probe-exec"),
+                        "exec spawn wrote nothing to the log: {logged:?}"
+                    );
+                }
+            }
+            other => panic!("unknown case {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn argv(cmd: &Command) -> Vec<String> {
+        let mut argv = vec![cmd.get_program().to_str().unwrap().to_string()];
+        argv.extend(cmd.get_args().map(|a| a.to_str().unwrap().to_string()));
+        argv
+    }
+
+    /// The command runs `tail` directly, with no priority wrapper.
+    #[cfg(unix)]
+    fn assert_bare(cmd: &Command, tail: &[&str]) {
+        assert_eq!(argv(cmd), tail, "expected an unwrapped command");
+    }
+
+    /// The command runs `tail` under the platform's low-priority wrapper.
+    /// Expectations are hardcoded per platform, not derived from
+    /// `worktrunk::priority::command`.
+    #[cfg(unix)]
+    fn assert_lowered(cmd: &Command, tail: &[&str]) {
+        let argv = argv(cmd);
+        #[cfg(target_os = "macos")]
+        {
+            let mut expected = vec!["/usr/sbin/taskpolicy", "-b"];
+            expected.extend(tail);
+            assert_eq!(argv, expected);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // `ionice` is wrapped only where the runner has it.
+            assert!(
+                argv[0] == "ionice" || argv[0] == "nice",
+                "unexpected wrapper in {argv:?}"
+            );
+            let mut expected = vec!["nice", "-n", "19", "--"];
+            expected.extend(tail);
+            assert!(
+                argv.ends_with(&expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                "{argv:?} does not end with {expected:?}"
+            );
+        }
     }
 
     #[test]

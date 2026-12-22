@@ -254,6 +254,17 @@ pub const STATIC_TEST_ENV_VARS: &[(&str, &str)] = &[
     // Disable delayed streaming for deterministic output across platforms.
     // Without this, slow CI triggers progress messages that don't appear on faster systems.
     ("WORKTRUNK_TEST_DELAYED_STREAM_MS", "-1"),
+    // Run detached internal operations (background removal, trash sweep) at normal
+    // priority. Tests poll for their completion with a fixed timeout, and the
+    // production low-priority policy (`taskpolicy -b` on macOS, `nice`/`ionice`
+    // on Linux) can starve them on a loaded host. Production keeps low priority
+    // when this is unset. NOTE: insta snapshots recorded before this variable
+    // existed lack it in their `info.env` metadata. Insta compares snapshot
+    // content only, so the stale metadata does not fail `cargo insta test
+    // --check`; the drift is accepted deliberately rather than rewriting
+    // hundreds of unrelated snapshot files. The next `--accept` run adds the
+    // key to them.
+    ("WORKTRUNK_TEST_NORMAL_PRIORITY", "1"),
 ];
 
 // NOTE: TERM is intentionally NOT in STATIC_TEST_ENV_VARS because:
