@@ -892,12 +892,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn detached_shell_waits_on_plain_sh_not_priority_wrapper() {
-        // Regression pin: the Command spawn_detached_unix waits on must be
-        // plain `sh` even for lowered internal ops. Reverting to
-        // worktrunk::priority::command("sh", true) would make the program
-        // /usr/sbin/taskpolicy (macOS) or nice/ionice (Linux), and these
-        // assertions fail. Uses the real builder with a user hook, whose
-        // priority is never lowered, and expects the exact legacy script.
+        // Pins the user-hook case: plain `sh` running the exact legacy script.
+        // The lowered internal-op case (plain `sh`, never the priority wrapper
+        // as the waited-on program) is pinned by `assert_shell_lowered` in
+        // `internal_op_low_priority_child`.
         let worktree = tempfile::tempdir().unwrap();
         let log_file = tempfile::NamedTempFile::new().unwrap();
         let user_hook = HookLog::hook(HookSource::User, HookType::PostStart, "server");
@@ -1375,7 +1373,7 @@ mod tests {
         assert_eq!(argv[2], "{ /usr/sbin/taskpolicy -b sh -c 'echo hi'; } &");
         #[cfg(not(target_os = "macos"))]
         assert!(
-            argv[2].starts_with("{ ") && argv[2].contains("nice -n 19 -- sh -c 'echo hi'"),
+            argv[2].starts_with("{ ") && argv[2].ends_with("nice -n 19 -- sh -c 'echo hi'; } &"),
             "{argv:?}"
         );
     }
