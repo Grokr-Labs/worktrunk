@@ -90,13 +90,7 @@ impl PtyResult {
     /// Avoids the │ border character that causes cross-platform rendering issues.
     fn panels(&self) -> (String, String) {
         let screen = self.parser.screen();
-        let list = screen
-            .rows(0, SEPARATOR_COL)
-            .map(|row| row.trim_end().to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim_end()
-            .to_string();
+        let list = list_panel_text(&self.parser);
         let preview = screen
             .rows(SEPARATOR_COL + 1, TERM_COLS - SEPARATOR_COL - 1)
             .map(|row| row.trim_end().to_string())
@@ -106,6 +100,33 @@ impl PtyResult {
             .to_string();
         (list, preview)
     }
+}
+
+/// List panel text: columns `0..SEPARATOR_COL`, trailing whitespace trimmed
+/// per row. Avoids the │ border character that causes cross-platform
+/// rendering issues.
+fn list_panel_text(parser: &vt100::Parser) -> String {
+    parser
+        .screen()
+        .rows(0, SEPARATOR_COL)
+        .map(|row| row.trim_end().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+/// True when the list panel still shows the `·` placeholder.
+///
+/// The picker renders rows progressively: a cell whose data has not arrived
+/// is blank until the drain loop's reveal event (200ms after the skeleton by
+/// default, immediately with `WORKTRUNK_PLACEHOLDER_REVEAL_MS=0`), then shows
+/// `·` until its collect task resolves (`src/commands/list/render.rs`
+/// `PLACEHOLDER`). A fully loaded list panel never contains `·`, so its
+/// absence signals all-rows-loaded only once the drain loop has started;
+/// before that the cells are blank and this returns false.
+fn list_panel_has_placeholder(parser: &vt100::Parser) -> bool {
+    list_panel_text(parser).contains('·')
 }
 
 /// Assert that exit code is valid for skim abort (0, 1, or 130)
@@ -273,7 +294,14 @@ fn exec_in_pty_with_input_expectations(
 ///
 /// `pre_abort_inputs` are sent before capturing (e.g., typing a filter or switching
 /// preview panels). Each input can optionally specify content that must appear before
-/// the screen is considered stable.
+/// the screen is considered stable. After the inputs, the capture waits for the list
+/// panel's `·` placeholders to clear so a partly loaded row cannot be snapshotted.
+///
+/// That placeholder wait only certifies rows once the picker's drain loop has started
+/// (post-skeleton git work done; the reveal fires on its first iteration). Between the
+/// skeleton and the drain start the cells are still blank, with no `·`, so a caller that
+/// passes no status-gated row expectation (e.g. `&[]`) is only protected by
+/// `wait_for_stable`'s 500ms window.
 fn exec_in_pty_capture_before_abort(
     command: &str,
     args: &[&str],
@@ -292,6 +320,10 @@ fn exec_in_pty_capture_before_abort(
     crate::common::configure_pty_command(&mut cmd);
     cmd.env("CLICOLOR_FORCE", "1");
     cmd.env("TERM", "xterm-256color");
+    // Promote pending cells to `·` immediately (default: blank for the first 200ms), so once
+    // the drain loop is running the "no placeholder" readiness check cannot pass on a blank,
+    // partly loaded row.
+    cmd.env("WORKTRUNK_PLACEHOLDER_REVEAL_MS", "0");
 
     for (key, value) in env_vars {
         cmd.env(key, value);
@@ -357,6 +389,15 @@ fn exec_in_pty_capture_before_abort(
         writer.flush().unwrap();
         wait_for_stable_with_content(&rx, &mut parser, *expected_content);
     }
+
+    // Row-text expectations above match strings that render before every
+    // column resolves (upstream, user marker and commit details render after
+    // the status symbol), and the 500ms fallback can capture a partly loaded
+    // row. Wait for the list panel's `·` placeholders to clear: once the drain
+    // loop is running (a status-gated row expectation guarantees it) that is the
+    // deterministic signal that every cell's data has arrived. Before the drain
+    // starts the cells are blank, so this wait cannot certify them.
+    wait_for_list_panel_loaded(&rx, &mut parser);
 
     // === CAPTURE: screen state is now stable — snapshot BEFORE aborting ===
     // The parser retains this state because we stop feeding output to it.
@@ -484,6 +525,31 @@ fn wait_for_stable_with_content(
     );
 }
 
+/// Wait until the list panel (columns `0..SEPARATOR_COL`) contains no `·`
+/// placeholder, meaning every row's data has fully loaded.
+///
+/// Panics with a screen dump if placeholders remain after STABILIZE_TIMEOUT:
+/// a persistent `·` means a collect task never resolved, and the committed
+/// snapshots contain no placeholders, so the snapshot would mismatch anyway.
+fn wait_for_list_panel_loaded(rx: &mpsc::Receiver<Vec<u8>>, parser: &mut vt100::Parser) {
+    let start = Instant::now();
+    while start.elapsed() < STABILIZE_TIMEOUT {
+        while let Ok(chunk) = rx.try_recv() {
+            parser.process(&chunk);
+        }
+        if !list_panel_has_placeholder(parser) {
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    panic!(
+        "Timed out after {:?} waiting for the list panel to finish loading \
+         (no `·` placeholders remain).\nScreen:\n{}",
+        STABILIZE_TIMEOUT,
+        parser.screen().contents()
+    );
+}
+
 /// Disable the picker's 500ms data collection timeout so all task results
 /// arrive before rendering. Without this, slow CI runners (especially macOS)
 /// can show `·` stale placeholders for columns whose data didn't arrive in
@@ -544,7 +610,9 @@ fn test_switch_picker_abort_with_escape(mut repo: TestRepo) {
         &["switch"],
         repo.root_path(),
         &env_vars,
-        &[], // No inputs before abort
+        // Gate on the loaded status column: the skeleton has no `^`, so the capture's
+        // placeholder wait cannot pass before the drain loop has started.
+        &[("", Some("@ main        ^"))], // gate only; no keystrokes before abort
     );
 
     assert_valid_abort_exit_code(result.exit_code);
@@ -573,8 +641,17 @@ fn test_switch_picker_with_multiple_worktrees(mut repo: TestRepo) {
         &["switch"],
         repo.root_path(),
         &env_vars,
-        // Wait for items to render before capturing (prevents flakiness on slow CI)
-        &[("", Some("feature-two"))],
+        // Wait for each row's loaded text, not just its branch name: the branch name is in
+        // the skeleton, so waiting on it can capture rows before their data arrives. The
+        // row strings are prefixes (upstream, user marker and Age columns render after the
+        // status symbol), so the capture helper additionally waits for the list panel's
+        // `·` placeholders to clear before snapshotting. The Age column is left out of the
+        // wait strings (its text is time-derived); the placeholder wait covers it.
+        &[
+            ("", Some("@ main             ^")),
+            ("", Some("+ feature-one      _")),
+            ("", Some("+ feature-two      _")),
+        ],
     );
 
     assert_valid_abort_exit_code(result.exit_code);
@@ -609,10 +686,17 @@ fn test_switch_picker_with_branches(mut repo: TestRepo) {
         &["switch", "--branches"],
         repo.root_path(),
         &env_vars,
-        // Wait for branch items to render before capturing. On macOS CI under
-        // heavy load, skim may show the prompt and header before item rows,
-        // causing wait_for_stable to capture too early (just the header).
-        &[("", Some("orphan-branch"))],
+        // Wait for each row's loaded text, not just its branch name: the branch name is in
+        // the skeleton, so waiting on it can capture rows before their data arrives (and
+        // before skim draws the rows at all on a loaded macOS CI runner). The row strings
+        // are prefixes (upstream and user marker columns render after the status
+        // symbol), so the capture helper additionally waits for the list panel's `·`
+        // placeholders to clear before snapshotting.
+        &[
+            ("", Some("@ main                 ^")),
+            ("", Some("+ active-worktree      _")),
+            ("", Some("orphan-branch       /_")),
+        ],
     );
 
     assert_valid_abort_exit_code(result.exit_code);
@@ -671,6 +755,7 @@ fn test_switch_picker_preview_panel_uncommitted(mut repo: TestRepo) {
         repo.root_path(),
         &env_vars,
         &[
+            ("", Some("+ feature   !  ↑")), // loaded status: the drain loop has started
             ("feature", None),
             ("1", Some("diff --git")), // Wait for diff to load
         ],
@@ -731,6 +816,7 @@ fn test_switch_picker_preview_panel_log(mut repo: TestRepo) {
         repo.root_path(),
         &env_vars,
         &[
+            ("", Some("+ feature      ↑")), // loaded status: the drain loop has started
             ("feature", None),
             ("2", Some("* ")), // Wait for git log output
         ],
@@ -824,6 +910,7 @@ fn test_new_feature() {
         repo.root_path(),
         &env_vars,
         &[
+            ("", Some("+ feature      ↑")), // loaded status: the drain loop has started
             ("feature", None),
             ("3", Some("diff --git")), // Wait for diff to load
         ],
@@ -878,6 +965,7 @@ fn test_switch_picker_preview_panel_summary(mut repo: TestRepo) {
         repo.root_path(),
         &env_vars,
         &[
+            ("", Some("+ feature      ↑")), // loaded status: the drain loop has started
             ("feature", None),
             ("5", Some("Configure")), // Wait for config hint
         ],
