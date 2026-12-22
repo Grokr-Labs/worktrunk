@@ -158,37 +158,15 @@ fn internal_op_low_priority(hook_log: &HookLog) -> bool {
     matches!(hook_log, HookLog::Internal(_)) && knob.ok().as_deref() != Some("1")
 }
 
-/// Build the shell script that [`spawn_detached_unix`] runs in its detached
-/// `sh -c`.
-///
-/// With `context_json`, the JSON is piped to the command's stdin via `printf`
-/// (more portable than `echo` for arbitrary content). The whole command is then
-/// wrapped in braces so `&` backgrounds the entire compound command: without
-/// them, `cmd1 && cmd2; cmd3 &` parses as two statements and only the last
-/// segment is backgrounded, since `;` binds looser than `&`.
-#[cfg(unix)]
-fn detached_shell_script(command: &str, context_json: Option<&str>) -> String {
-    let full_command = match context_json {
-        Some(json) => format!(
-            "printf '%s' {} | {{ {}{} }}",
-            shell_escape::escape(json.into()),
-            command,
-            posix_command_separator(command)
-        ),
-        None => command.to_string(),
-    };
-
-    format!(
-        "{{ {}{} }} &",
-        full_command,
-        posix_command_separator(&full_command)
-    )
-}
-
-/// Build the fully-configured `Command` that [`spawn_detached_unix`] spawns:
-/// `sh -c <shell_cmd>` under the lowered-priority policy when
-/// [`internal_op_low_priority`] says so, output redirected to `log_file`, in
+/// Build the fully-configured `Command` that [`spawn_detached_unix`] spawns and
+/// waits on: always plain `sh -c <script>`, output redirected to `log_file`, in
 /// its own process group.
+///
+/// When [`internal_op_low_priority`] says so, the lowered-priority policy
+/// rides inside the script on the backgrounded job only
+/// ([`build_detached_shell_command`]). The shell wt waits on is never lowered:
+/// under heavy load a lowered shell can be starved before it reaches its `&`,
+/// stalling the wait (brw-6ykybd).
 ///
 /// This is the only place the shell spawn path constructs its `Command`, and it
 /// takes the [`HookLog`] rather than a flag, so neither this function nor its
@@ -197,14 +175,20 @@ fn detached_shell_script(command: &str, context_json: Option<&str>) -> String {
 #[cfg(unix)]
 fn detached_shell_spawn(
     worktree_path: &Path,
-    shell_cmd: &str,
+    command: &str,
+    context_json: Option<&str>,
     log_file: fs::File,
     hook_log: &HookLog,
 ) -> anyhow::Result<Command> {
     use std::os::unix::process::CommandExt;
 
-    let mut cmd = worktrunk::priority::command("sh", internal_op_low_priority(hook_log));
-    cmd.arg("-c").arg(shell_cmd);
+    let shell_cmd = build_detached_shell_command(
+        command,
+        context_json,
+        worktrunk::priority::wrapper_argv(internal_op_low_priority(hook_log)),
+    );
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(&shell_cmd);
 
     // Detachment via process_group(0): puts the spawned shell in its own process
     // group. When the controlling PTY closes, SIGHUP goes to the foreground
@@ -262,9 +246,11 @@ fn detached_exec_spawn(
 /// - On Unix: uses `process_group(0)` to create a new process group (survives PTY closure)
 /// - On Windows: uses `CREATE_NEW_PROCESS_GROUP` to detach from console
 ///
-/// Internal ops (`HookLog::Internal`) are run at lowered priority via
-/// [`worktrunk::priority::command`] so their I/O and CPU don't compete with
-/// user-visible work; user hooks run at normal priority.
+/// Internal ops (`HookLog::Internal`) lower the priority of the backgrounded
+/// command only — the wrapper shell that this function waits on always runs
+/// at normal priority (see [`build_detached_shell_command`]) — so their I/O
+/// and CPU don't compete with user-visible work. User hooks run at normal
+/// priority.
 ///
 /// Logs are centralized in the main worktree's `.git/wt/logs/` directory.
 pub fn spawn_detached(
@@ -296,6 +282,68 @@ pub fn spawn_detached(
     Ok(log_path)
 }
 
+/// Build the `sh -c` script for a detached background process.
+///
+/// Wraps `command` in braces so the trailing `&` backgrounds the whole
+/// compound statement, optionally piping `context_json` to its stdin via
+/// `printf`.
+///
+/// When `prefix` is non-empty (the [`worktrunk::priority::wrapper_argv`]
+/// policy argv), the full command runs in a nested `sh -c` under the prefix:
+/// only the backgrounded job is lowered, while the outer shell that
+/// [`spawn_detached_unix`] waits on runs at normal priority. Under heavy
+/// load a lowered shell can be starved indefinitely before it even reaches
+/// the `&` (brw-6ykybd), and wt blocks on that wait. With an empty prefix
+/// (user hooks, or non-lowering) the output is byte-for-byte the historical
+/// form.
+#[cfg(unix)]
+fn build_detached_shell_command(
+    command: &str,
+    context_json: Option<&str>,
+    prefix: &[&str],
+) -> String {
+    // Build the command, optionally piping JSON context to stdin
+    let full_command = match context_json {
+        Some(json) => {
+            // Use printf to pipe JSON to the command's stdin
+            // printf is more portable than echo for arbitrary content
+            // Wrap command in braces to ensure proper grouping with &&, ||, etc.
+            format!(
+                "printf '%s' {} | {{ {}{} }}",
+                shell_escape::escape(json.into()),
+                command,
+                posix_command_separator(command)
+            )
+        }
+        None => command.to_string(),
+    };
+
+    // Wrap in braces so `&` backgrounds the entire compound command.
+    // Without braces, `cmd1 && cmd2; cmd3 &` parses as two statements:
+    // `cmd1 && cmd2` (foreground) then `cmd3 &` (background) — the semicolon
+    // has lower precedence than `&`, so only the last segment is backgrounded.
+    let backgrounded = if prefix.is_empty() {
+        full_command
+    } else {
+        // Lower the backgrounded job only: run the full command in a nested
+        // `sh -c` under the policy prefix. The prefix elements are policy
+        // constants without shell metacharacters; the full command is
+        // single-quoted (shell-escape closes and reopens the quote around any
+        // embedded `'`), so the inner shell re-parses it unchanged.
+        format!(
+            "{} sh -c {}",
+            prefix.join(" "),
+            shell_escape::escape(full_command.into())
+        )
+    };
+
+    format!(
+        "{{ {}{} }} &",
+        backgrounded,
+        posix_command_separator(&backgrounded)
+    )
+}
+
 #[cfg(unix)]
 fn spawn_detached_unix(
     worktree_path: &Path,
@@ -304,9 +352,10 @@ fn spawn_detached_unix(
     context_json: Option<&str>,
     hook_log: &HookLog,
 ) -> anyhow::Result<()> {
-    // Build (priority policy + detachment) in [`detached_shell_spawn`], then run it.
-    let shell_cmd = detached_shell_script(command, context_json);
-    let mut child = detached_shell_spawn(worktree_path, &shell_cmd, log_file, hook_log)?
+    // The shell built here is the one waited on below, so it always runs at
+    // normal priority (see [`detached_shell_spawn`]); the lowered policy is
+    // applied inside the script, to the backgrounded job only.
+    let mut child = detached_shell_spawn(worktree_path, command, context_json, log_file, hook_log)?
         .spawn()
         .context("Failed to spawn detached process")?;
 
@@ -835,6 +884,133 @@ mod tests {
         assert_ne!(a, b, "should not collide: {a} vs {b}");
     }
 
+    // ==================== build_detached_shell_command (unix) ====================
+    //
+    // brw-6ykybd: the shell wt waits on must run at normal priority; only the
+    // backgrounded command inside it may carry the low-priority prefix.
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_waits_on_plain_sh_not_priority_wrapper() {
+        // Pins the user-hook case: plain `sh` running the exact legacy script.
+        // The lowered internal-op case (plain `sh`, never the priority wrapper
+        // as the waited-on program) is pinned by `assert_shell_lowered` in
+        // `internal_op_low_priority_child`.
+        let worktree = tempfile::tempdir().unwrap();
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        let user_hook = HookLog::hook(HookSource::User, HookType::PostStart, "server");
+        let plain = detached_shell_spawn(
+            worktree.path(),
+            "echo hi",
+            None,
+            log_file.as_file().try_clone().unwrap(),
+            &user_hook,
+        )
+        .unwrap();
+        assert_eq!(plain.get_program(), "sh");
+        let args: Vec<&str> = plain.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["-c", "{ echo hi; } &"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_no_prefix_no_context_is_legacy_form() {
+        assert_eq!(
+            build_detached_shell_command("echo hi", None, &[]),
+            "{ echo hi; } &"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_no_prefix_with_context_is_legacy_form() {
+        // Byte-for-byte the historical printf-pipe form (user hooks path).
+        assert_eq!(
+            build_detached_shell_command("echo hi", Some(r#"{"a":1}"#), &[]),
+            r#"{ printf '%s' '{"a":1}' | { echo hi; }; } &"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_macos_prefix_wraps_only_inner_command() {
+        assert_eq!(
+            build_detached_shell_command("echo hi", None, &["/usr/sbin/taskpolicy", "-b"]),
+            "{ /usr/sbin/taskpolicy -b sh -c 'echo hi'; } &"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_linux_prefix_wraps_only_inner_command() {
+        assert_eq!(
+            build_detached_shell_command("rm -rf x", None, &["nice", "-n", "19", "--"]),
+            "{ nice -n 19 -- sh -c 'rm -rf x'; } &"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_prefix_with_context_keeps_printf_inside_inner() {
+        // JSON with quotes, single quotes, $ and a newline must survive two
+        // levels of single-quoting; structural check here, delivery is proven
+        // by the execution test below.
+        let json = "line1\n{\"k\": \"it's $HOME `x` $(y)\"}";
+        let script =
+            build_detached_shell_command("cat", Some(json), &["/usr/sbin/taskpolicy", "-b"]);
+        assert!(
+            script.starts_with("{ /usr/sbin/taskpolicy -b sh -c '"),
+            "outer wrapper missing: {script}"
+        );
+        assert!(script.ends_with("'; } &"), "inner not closed: {script}");
+        // The printf pipe belongs to the inner script, not the outer wrapper
+        // (escaping rewrites the literal `printf '%s'` inside the quotes).
+        assert_eq!(script.matches("printf").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shell_low_prefix_delivers_json_to_backgrounded_command() {
+        // Execution check: run the built script under sh with a plain `env`
+        // prefix and confirm the backgrounded command receives the context
+        // JSON on stdin, intact through the nested quoting.
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("out.json");
+        let json = "line1\n{\"k\": \"it's $HOME `x` $(y)\"}";
+        let escaped_out = shell_escape::escape(out_path.to_string_lossy());
+        let command = format!("cat > {escaped_out}");
+        let script = build_detached_shell_command(&command, Some(json), &["env"]);
+
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "outer shell failed: {script}");
+
+        // The backgrounded job runs after the outer shell exits; poll briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(&out_path) {
+                if contents == json {
+                    return;
+                }
+                assert!(
+                    json.starts_with(&contents),
+                    "backgrounded command received corrupted stdin: {contents:?}"
+                );
+                // Partial write; keep polling until the full payload lands.
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backgrounded command never ran or never wrote its stdin"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn test_posix_command_separator() {
         // Commands ending with newline don't need separator
@@ -1052,7 +1228,8 @@ mod tests {
         let shell_spawn = |log: &HookLog| {
             detached_shell_spawn(
                 worktree.path(),
-                "{ true; } &",
+                "echo hi",
+                None,
                 log_file.as_file().try_clone().unwrap(),
                 log,
             )
@@ -1094,18 +1271,18 @@ mod tests {
             // asserting here covers a spawn path that stopped using them.
             "spawn-unset" | "spawn-zero" => {
                 for log in [&remove, &sweep] {
-                    assert_lowered(&shell_spawn(log), &["sh", "-c", "{ true; } &"]);
+                    assert_shell_lowered(&shell_spawn(log));
                     assert_lowered(&exec_spawn(log), &["/bin/echo", "run-pipeline"]);
                 }
             }
             "spawn-one" => {
                 for log in [&remove, &sweep] {
-                    assert_bare(&shell_spawn(log), &["sh", "-c", "{ true; } &"]);
+                    assert_bare(&shell_spawn(log), &["sh", "-c", "{ echo hi; } &"]);
                     assert_bare(&exec_spawn(log), &["/bin/echo", "run-pipeline"]);
                 }
             }
             "spawn-user-hook-unset" | "spawn-user-hook-knob" => {
-                assert_bare(&shell_spawn(&user_hook), &["sh", "-c", "{ true; } &"]);
+                assert_bare(&shell_spawn(&user_hook), &["sh", "-c", "{ echo hi; } &"]);
                 assert_bare(&exec_spawn(&user_hook), &["/bin/echo", "run-pipeline"]);
             }
             // The built Commands really run: the wrapper binaries exist, the
@@ -1118,6 +1295,7 @@ mod tests {
                     let mut child = detached_shell_spawn(
                         worktree.path(),
                         "echo probe-shell",
+                        None,
                         probe_log.as_file().try_clone().unwrap(),
                         log,
                     )
@@ -1125,7 +1303,16 @@ mod tests {
                     .spawn()
                     .unwrap();
                     child.wait().unwrap();
-                    let logged = fs::read_to_string(probe_log.path()).unwrap();
+                    // The waited-on shell exits once the job is backgrounded, so
+                    // the job's output arrives later: poll for it.
+                    let mut logged = String::new();
+                    for _ in 0..200 {
+                        logged = fs::read_to_string(probe_log.path()).unwrap();
+                        if logged.contains("probe-shell") {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     assert!(
                         logged.contains("probe-shell"),
                         "shell spawn wrote nothing to the log: {logged:?}"
@@ -1167,6 +1354,28 @@ mod tests {
     #[cfg(unix)]
     fn assert_bare(cmd: &Command, tail: &[&str]) {
         assert_eq!(argv(cmd), tail, "expected an unwrapped command");
+    }
+
+    /// The shell spawn is plain `sh -c <script>` (never the priority wrapper
+    /// itself, brw-6ykybd); the platform's low-priority prefix sits inside the
+    /// script, on the backgrounded job only. Expectations are hardcoded per
+    /// platform, not derived from `worktrunk::priority`.
+    #[cfg(unix)]
+    fn assert_shell_lowered(cmd: &Command) {
+        let argv = argv(cmd);
+        assert_eq!(
+            &argv[..2],
+            ["sh", "-c"],
+            "waited-on program must be plain sh"
+        );
+        assert_eq!(argv.len(), 3, "{argv:?}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(argv[2], "{ /usr/sbin/taskpolicy -b sh -c 'echo hi'; } &");
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            argv[2].starts_with("{ ") && argv[2].ends_with("nice -n 19 -- sh -c 'echo hi'; } &"),
+            "{argv:?}"
+        );
     }
 
     /// The command runs `tail` under the platform's low-priority wrapper.
