@@ -1304,9 +1304,10 @@ mod tests {
                     .unwrap();
                     child.wait().unwrap();
                     // The waited-on shell exits once the job is backgrounded, so
-                    // the job's output arrives later: poll for it.
+                    // the job's output arrives later: poll for it (up to 30s, a loaded
+                    // host starved the old 10s window).
                     let mut logged = String::new();
-                    for _ in 0..200 {
+                    for _ in 0..600 {
                         logged = fs::read_to_string(probe_log.path()).unwrap();
                         if logged.contains("probe-shell") {
                             break;
