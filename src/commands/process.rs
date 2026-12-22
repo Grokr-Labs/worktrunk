@@ -996,18 +996,24 @@ mod tests {
             ("spawn-runs", None),
         ];
         for (case, knob) in cases {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut cmd = worktrunk::shell_exec::Cmd::new(
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
             // `--exact` matches the full test path; a short name would match
             // nothing and the child would exit 0 having run no tests.
-            cmd.arg("--exact")
-                .arg("commands::process::tests::internal_op_low_priority_child")
-                .arg("--nocapture")
-                .env("KNOB_TEST_CASE", *case)
-                .env_remove(NORMAL_PRIORITY_ENV);
-            if let Some(value) = knob {
-                cmd.env(NORMAL_PRIORITY_ENV, *value);
-            }
-            let output = cmd.output().unwrap();
+            .arg("--exact")
+            .arg("commands::process::tests::internal_op_low_priority_child")
+            .arg("--nocapture")
+            .env("KNOB_TEST_CASE", *case);
+            // Set or remove, never both: `Cmd` applies removals after sets.
+            cmd = match knob {
+                Some(value) => cmd.env(NORMAL_PRIORITY_ENV, *value),
+                None => cmd.env_remove(NORMAL_PRIORITY_ENV),
+            };
+            let output = cmd.run().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),
