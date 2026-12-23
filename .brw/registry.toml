@@ -1,0 +1,121 @@
+# worktrunk placement registry (schema v1).
+# Top-level directories, plus a merge entry for the wt merge command, which
+# most cards here concern. Other root files and .cargo/, .claude/ and .config/
+# belong to the project.
+schema_version = 1
+
+[project]
+key = "worktrunk"
+maturity = "production"
+
+[project.stall_hours]
+investigate = 48
+planning = 48
+in_progress_with_session = 24
+in_progress_without_session = 72
+
+[entries.cli]
+# The wt binary and library: commands, config, git, shell integration, output.
+kind = "product"
+globs = ["src/**", "build.rs"]
+depends_on = ["vendor", "templates", "merge"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.merge]
+# wt merge: the command, its re-gate step and remote reconcile. The merge -> cli
+# edge is left out on purpose so merge stays primary on cards touching both;
+# a cli-only change therefore does not list merge as a secondary.
+kind = "product"
+globs = [
+  "src/commands/merge.rs",
+  "src/commands/merge_regate.rs",
+  "src/commands/worktree/remote_reconcile.rs",
+]
+depends_on = []
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.templates]
+# Shell integration templates rendered by wt config shell init.
+kind = "product"
+globs = ["templates/**"]
+depends_on = []
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.vendor]
+# The vendored skim-tuikit fork patched in through Cargo.toml.
+kind = "product"
+globs = ["vendor/**"]
+depends_on = []
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.tests]
+# Integration tests, snapshots, fixtures and the workspace test helpers.
+kind = "product"
+globs = ["tests/**"]
+depends_on = ["cli", "merge", "templates", "vendor"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.benches]
+# Benchmarks.
+kind = "product"
+globs = ["benches/**"]
+depends_on = ["cli"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.dev]
+# Example configs, the fleet user config and the editor plugin.
+kind = "product"
+globs = ["dev/**"]
+depends_on = ["cli"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.packaging]
+# Nix flake and module, release config and the fleet user-config install script.
+kind = "product"
+globs = ["nix/**", "scripts/**", "flake.nix", "flake.lock", "dist-workspace.toml"]
+depends_on = ["cli", "dev"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.ci]
+# GitHub workflows, AUR package and Codecov config.
+kind = "product"
+globs = [".github/**"]
+depends_on = ["cli", "tests", "benches"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.skills]
+# The worktrunk agent skill, its plugin manifest and hooks, and the command
+# reference synced from docs/.
+kind = "product"
+globs = ["skills/**", ".claude-plugin/**"]
+depends_on = ["cli", "merge", "docs"]
+maturity = "production"
+kept_data = false
+retired = false
+
+[entries.docs]
+# Documentation site. depends_on keeps a code-plus-docs card placed on the code.
+kind = "product"
+globs = ["docs/**"]
+depends_on = ["cli", "merge"]
+maturity = "production"
+kept_data = false
+retired = false
