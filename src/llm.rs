@@ -550,17 +550,29 @@ pub(crate) fn generate_commit_message(
     if commit_generation_config.is_configured() {
         let command = commit_generation_config.command.as_ref().unwrap();
         // Commit generation is explicitly configured - fail if it doesn't work
-        return try_generate_commit_message(command, commit_generation_config).map_err(|e| {
-            worktrunk::git::GitError::LlmCommandFailed {
-                command: command.clone(),
-                error: e.to_string(),
-                reproduction_command: Some(format_reproduction_command(
-                    "wt step commit --show-prompt",
-                    command,
-                )),
-            }
-            .into()
-        });
+        let generated =
+            try_generate_commit_message(command, commit_generation_config).map_err(|e| {
+                anyhow::Error::from(worktrunk::git::GitError::LlmCommandFailed {
+                    command: command.clone(),
+                    error: e.to_string(),
+                    reproduction_command: Some(format_reproduction_command(
+                        "wt step commit --show-prompt",
+                        command,
+                    )),
+                })
+            })?;
+        // brw-miu7jq: a raw tool call is not a message. A lone commit made here
+        // is passed through verbatim as the squash message, so guard this path too.
+        if !looks_like_tool_call_block(&generated) {
+            return Ok(generated);
+        }
+        eprintln!(
+            "{}",
+            warning_message(
+                "commit.generation returned a raw tool call, not a message; \
+                 describing the staged files instead"
+            )
+        );
     }
 
     // Fallback: generate a descriptive commit message based on changed files
@@ -1612,6 +1624,16 @@ diff --git a/Cargo.lock b/Cargo.lock
             "feat: add parser\n\nHandles <function=x> tags."
         ));
         assert!(!looks_like_tool_call_block(""));
+    }
+
+    #[test]
+    fn tool_call_answer_to_a_commit_falls_back_to_the_staged_files() {
+        let config = CommitGenerationConfig {
+            command: Some("cat >/dev/null; printf '<tool_call>\\n<function=Bash>\\n'".to_string()),
+            ..Default::default()
+        };
+        let message = generate_commit_message(&config).unwrap();
+        assert!(!message.contains("tool_call"), "got {message:?}");
     }
 
     #[test]
