@@ -917,6 +917,13 @@ fn setup_snapshot_settings_for_paths_with_home(
         "$1 # $2",
     );
 
+    // Newer Git (2.56) names the ambiguous remote branches when `git worktree add` cannot
+    // pick one; older Git said "invalid reference". Normalize to the older wording.
+    settings.add_filter(
+        r"fatal: '([^']+)' matched multiple \(\d+\) remote tracking branches",
+        "fatal: invalid reference: $1",
+    );
+
     // Normalize OS-specific error messages in gutter output
     // Ubuntu may produce "Broken pipe (os error 32)" instead of the expected error
     // when capturing stderr from shell commands due to timing/buffering differences
