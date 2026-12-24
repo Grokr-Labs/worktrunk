@@ -669,7 +669,7 @@ pub(crate) fn generate_squash_message(
             commit_generation_config,
         )?;
 
-        return execute_llm_command(command, &prompt).map_err(|e| {
+        let generated = execute_llm_command(command, &prompt).map_err(|e| {
             worktrunk::git::GitError::LlmCommandFailed {
                 command: command.clone(),
                 error: e.to_string(),
@@ -678,18 +678,60 @@ pub(crate) fn generate_squash_message(
                     command,
                 )),
             }
-            .into()
-        });
+        })?;
+        // A generator that answered with a raw tool call has not written a
+        // message (brw-miu7jq: main f74f7fa carries one as its whole message).
+        // Describe the branch's own commits instead of landing the block.
+        if looks_like_tool_call_block(&generated) {
+            eprintln!(
+                "{}",
+                warning_message(
+                    "commit.generation returned a raw tool call, not a message; \
+                     using the branch commits as the message"
+                )
+            );
+            return Ok(deterministic_squash_message(subjects, current_branch));
+        }
+        return Ok(generated);
     }
 
     // Fallback: deterministic commit message (only when not configured)
+    Ok(deterministic_squash_message(subjects, current_branch))
+}
+
+/// The message built from the branch's own commit subjects, used when no
+/// generator is configured or its answer is not a message.
+fn deterministic_squash_message(subjects: &[String], current_branch: &str) -> String {
     let mut commit_message = format!("Squash commits from {}\n\n", current_branch);
     commit_message.push_str("Combined commits:\n");
     for subject in subjects.iter().rev() {
         // Reverse so they're in chronological order
         commit_message.push_str(&format!("- {}\n", subject));
     }
-    Ok(commit_message)
+    commit_message
+}
+
+/// Is the generator's output a raw tool-call block rather than a message?
+///
+/// brw-miu7jq: the generator once answered with its own tool-call markup
+/// (`<tool_call>`, `<function=Bash>`, `<parameter=command>`) and `wt merge`
+/// put that on main as the whole commit message. The check is on the first
+/// non-blank line, so a message that merely mentions such a tag later is kept.
+pub(crate) fn looks_like_tool_call_block(message: &str) -> bool {
+    const OPENERS: [&str; 6] = [
+        "<tool_call",
+        "<function=",
+        "<function_call",
+        "<invoke",
+        "<parameter=",
+        "<tool_use",
+    ];
+    let first = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    OPENERS.iter().any(|opener| first.starts_with(opener))
 }
 
 /// Build the squash prompt from commits being squashed.
@@ -1554,6 +1596,37 @@ diff --git a/Cargo.lock b/Cargo.lock
         // Shell metacharacters — needs wrapping
         let result = format_reproduction_command("git diff", "cmd1 && cmd2");
         assert_snapshot!(result, @"git diff | sh -c 'cmd1 && cmd2'");
+    }
+
+    #[test]
+    fn tool_call_blocks_are_recognised_by_their_first_line() {
+        // The shape of the message on f74f7fa.
+        let f74f7fa = "<tool_call>\n\n<function=Bash>\n<parameter=command>\ngit log\n</parameter>\n</function>\n</tool_call>";
+        assert!(looks_like_tool_call_block(f74f7fa));
+        assert!(looks_like_tool_call_block("\n  <function=Bash>\n"));
+        assert!(looks_like_tool_call_block("<invoke name=\"Bash\">"));
+        assert!(!looks_like_tool_call_block(
+            "fix: Stop emitting <tool_call> blocks"
+        ));
+        assert!(!looks_like_tool_call_block(
+            "feat: add parser\n\nHandles <function=x> tags."
+        ));
+        assert!(!looks_like_tool_call_block(""));
+    }
+
+    #[test]
+    fn tool_call_answer_falls_back_to_the_branch_commits() {
+        let config = CommitGenerationConfig {
+            command: Some("cat >/dev/null; printf '<tool_call>\\n<function=Bash>\\n'".to_string()),
+            ..Default::default()
+        };
+        let subjects = vec!["second".to_string(), "first".to_string()];
+        let message =
+            generate_squash_message("HEAD", "HEAD", &subjects, "feat/x", "repo", &config).unwrap();
+        assert_eq!(
+            message,
+            "Squash commits from feat/x\n\nCombined commits:\n- first\n- second\n"
+        );
     }
 
     #[test]
