@@ -1633,7 +1633,10 @@ diff --git a/Cargo.lock b/Cargo.lock
             ..Default::default()
         };
         let message = generate_commit_message(&config).unwrap();
-        assert!(!message.contains("tool_call"), "got {message:?}");
+        assert!(
+            message == "WIP: Changes" || message.starts_with("Changes to "),
+            "got {message:?}"
+        );
     }
 
     #[test]
