@@ -62,20 +62,85 @@ pub fn wt_bin() -> PathBuf {
 /// Path to a workspace member binary (e.g., `wt-perf`, `mock-stub`).
 ///
 /// These are binaries from other workspace packages (not the main `wt` crate),
-/// so `CARGO_BIN_EXE_<name>` isn't available. Derives the path from the test
-/// executable's location in `target/debug/deps/`.
+/// so `CARGO_BIN_EXE_<name>` isn't available. Cargo puts the test executable
+/// in `target/<profile>/deps/` with the classic layout and in
+/// `target/<profile>/build/<package>/<hash>/out/` with the newer one, while the
+/// workspace binaries land in `target/<profile>/` either way, so this searches
+/// the executable's ancestors for the first directory that holds the binary.
 pub fn workspace_bin(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().expect("failed to get test executable path");
-    path.pop(); // Remove test binary name
-    path.pop(); // Remove deps/
+    let exe = std::env::current_exe().expect("failed to get test executable path");
+    find_in_ancestors(&exe, name).unwrap_or_else(|| {
+        panic!(
+            "workspace binary `{name}` not found in any parent of {}; \
+             build it first (`cargo build --workspace`)",
+            exe.display()
+        )
+    })
+}
 
+/// The `name` binary in the nearest ancestor directory of `start` that holds it.
+fn find_in_ancestors(start: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
-    path.push(format!("{name}.exe"));
-
+    let file_name = format!("{name}.exe");
     #[cfg(not(windows))]
-    path.push(name);
+    let file_name = name.to_string();
 
-    path
+    start
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&file_name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod workspace_bin_tests {
+    use super::find_in_ancestors;
+    use std::fs;
+
+    fn bin_name() -> String {
+        format!("mock-stub{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    fn touch(path: &std::path::Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn finds_the_binary_from_the_classic_deps_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join("target/debug");
+        touch(&debug.join(bin_name()));
+        let exe = debug.join("deps/integration-abc");
+        touch(&exe);
+        assert_eq!(
+            find_in_ancestors(&exe, "mock-stub"),
+            Some(debug.join(bin_name()))
+        );
+    }
+
+    #[test]
+    fn finds_the_binary_from_the_build_dir_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join("target/debug");
+        touch(&debug.join(bin_name()));
+        let exe = debug.join("build/worktrunk/f4242f775457b3ad/out/integration-f4242f775457b3ad");
+        touch(&exe);
+        // cargo keeps a directory with the binary's name in build/; it is not the binary.
+        fs::create_dir_all(debug.join("build").join(bin_name())).unwrap();
+        assert_eq!(
+            find_in_ancestors(&exe, "mock-stub"),
+            Some(debug.join(bin_name()))
+        );
+    }
+
+    #[test]
+    fn is_none_when_no_ancestor_holds_the_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("target/debug/deps/integration-abc");
+        touch(&exe);
+        assert_eq!(find_in_ancestors(&exe, "mock-stub"), None);
+    }
 }
 use tempfile::TempDir;
 

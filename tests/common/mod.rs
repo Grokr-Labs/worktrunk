@@ -917,6 +917,13 @@ fn setup_snapshot_settings_for_paths_with_home(
         "$1 # $2",
     );
 
+    // Newer Git (2.56) names the ambiguous remote branches when `git worktree add` cannot
+    // pick one; older Git said "invalid reference". Normalize to the older wording.
+    settings.add_filter(
+        r"fatal: '([^']+)' matched multiple \(\d+\) remote tracking branches",
+        "fatal: invalid reference: $1",
+    );
+
     // Normalize OS-specific error messages in gutter output
     // Ubuntu may produce "Broken pipe (os error 32)" instead of the expected error
     // when capturing stderr from shell commands due to timing/buffering differences
@@ -1156,6 +1163,13 @@ pub fn add_pty_filters(settings: &mut insta::Settings) {
     // macOS and Linux PTYs generate ANSI codes slightly differently.
     // This handles lines that start with ESC[0m (reset).
     settings.add_filter(r"(?m)^\x1b\[0m", "");
+
+    // Interactive bash on macOS sometimes prints this job-control race to the PTY when a
+    // child has already exec'd before the parent's setpgid; the line is not command output.
+    settings.add_filter(
+        r"(?m)^bash: child setpgid \(\d+ to \d+\): Operation not permitted\r?\n",
+        "",
+    );
 }
 
 /// Add filters for binary paths (target/debug/wt) in PTY output.
