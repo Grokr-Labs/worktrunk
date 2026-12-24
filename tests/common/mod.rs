@@ -1163,6 +1163,13 @@ pub fn add_pty_filters(settings: &mut insta::Settings) {
     // macOS and Linux PTYs generate ANSI codes slightly differently.
     // This handles lines that start with ESC[0m (reset).
     settings.add_filter(r"(?m)^\x1b\[0m", "");
+
+    // Interactive bash on macOS sometimes prints this job-control race to the PTY when a
+    // child has already exec'd before the parent's setpgid; the line is not command output.
+    settings.add_filter(
+        r"(?m)^bash: child setpgid \(\d+ to \d+\): Operation not permitted\r?\n",
+        "",
+    );
 }
 
 /// Add filters for binary paths (target/debug/wt) in PTY output.
