@@ -97,6 +97,10 @@ mod workspace_bin_tests {
     use super::find_in_ancestors;
     use std::fs;
 
+    fn bin_name() -> String {
+        format!("mock-stub{}", std::env::consts::EXE_SUFFIX)
+    }
+
     fn touch(path: &std::path::Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"").unwrap();
@@ -106,12 +110,12 @@ mod workspace_bin_tests {
     fn finds_the_binary_from_the_classic_deps_layout() {
         let root = tempfile::tempdir().unwrap();
         let debug = root.path().join("target/debug");
-        touch(&debug.join("mock-stub"));
+        touch(&debug.join(bin_name()));
         let exe = debug.join("deps/integration-abc");
         touch(&exe);
         assert_eq!(
             find_in_ancestors(&exe, "mock-stub"),
-            Some(debug.join("mock-stub"))
+            Some(debug.join(bin_name()))
         );
     }
 
@@ -119,12 +123,14 @@ mod workspace_bin_tests {
     fn finds_the_binary_from_the_build_dir_layout() {
         let root = tempfile::tempdir().unwrap();
         let debug = root.path().join("target/debug");
-        touch(&debug.join("mock-stub"));
+        touch(&debug.join(bin_name()));
         let exe = debug.join("build/worktrunk/f4242f775457b3ad/out/integration-f4242f775457b3ad");
         touch(&exe);
+        // cargo keeps a directory with the binary's name in build/; it is not the binary.
+        fs::create_dir_all(debug.join("build").join(bin_name())).unwrap();
         assert_eq!(
             find_in_ancestors(&exe, "mock-stub"),
-            Some(debug.join("mock-stub"))
+            Some(debug.join(bin_name()))
         );
     }
 

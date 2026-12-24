@@ -60,6 +60,7 @@ task coverage
 
 ```bash
 pre-commit run --all-files              # lints only
+cargo build --workspace                 # integration tests need mock-stub and wt-perf built
 cargo test --lib --bins                 # unit tests only
 cargo test --test integration           # integration tests (no shell tests)
 cargo test --test integration --features shell-integration-tests  # with shell tests
