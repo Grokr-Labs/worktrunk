@@ -1,0 +1,54 @@
+# .brw/delivery.toml for worktrunk (project WT). "OPEN:" marks a guess or a gap not grounded in the repo.
+project = "WT"
+merge_host = "grokrlabs"   # OPEN: .config/wt.toml [post-merge] runs `cargo install --path .` on the merging host; which host merges is not in the repo
+read_only_access = "git read of origin (github.com/Grokr-Labs/worktrunk) and `wt --version` on each host; OPEN: no running system to read"
+outside_dependencies = ["GitHub (origin remote, Actions, Releases)", "crates.io", "max-sixty/homebrew-worktrunk tap (dist-workspace.toml tap; the cargo-dist publish-homebrew job in release.yaml writes the formula)"]
+narrow_line_paths = [
+  ".config/wt.toml",
+  ".github/workflows/release.yaml",
+  "src/commands/merge.rs",   # wt merge is the gate every repo in the fleet passes through
+  "dist-workspace.toml",
+]
+containment_step = "none: a CLI has no process to stop; OPEN: revert the merge commit and cargo install --path . on the affected hosts"
+
+[repository]
+remote = "github.com/Grokr-Labs/worktrunk"   # a fork; Cargo.toml repository = github.com/max-sixty/worktrunk is the upstream
+target_branch = "main"
+
+[deploy]
+restarts_tracker = false
+mechanism = "none"   # HOTSPOT: repo shows no deploy. Only `[post-merge] install = cargo install --path .` (local), tag-driven release.yaml (cargo-dist) and a separate Homebrew formula repo.
+
+[scenarios]
+dir = ".brw/scenarios"   # none exist; none are required because the project does not deploy or list targets
+
+[isolated_runtime]
+description = "The integration tests build throwaway git repos and worktrees under temp dirs; no shared state is touched"
+start = "cargo test --features shell-integration-tests"   # OPEN: confirm no live ~/.config/worktrunk is read
+
+[revert]
+path = "git revert of the merge commit on a branch made with wt switch --create, merged through wt merge and the same gates; OPEN: hosts then need cargo install --path ."
+
+[done]
+empty_reason = "unused when stages are listed"
+
+[[done.stages]]
+name = "merged"
+proof = "wt merge landed the commit on origin/main with every [[pre-merge]] gate in .config/wt.toml passing"
+
+# OPEN: a "deployed" stage ("wt --version on grokrlabs/grunkle reports the merge commit") is possible: wt --version prints the commit, but no repo file installs it on those hosts.
+
+[risky_paths]
+kept_data = ["src/config/**"]   # OPEN: no kept data store; user config is the nearest
+secrets_auth = ["src/llm.rs"]   # OPEN: commit-message LLM caller; no auth module exists
+safety_hooks = [".claude/**", ".pre-commit-config.yaml"]
+merge_deploy_gates = [".config/wt.toml", ".github/workflows/ci.yaml", ".github/workflows/release.yaml", "dist-workspace.toml"]
+host_config = [".config/nextest.toml", "Taskfile.yaml", "rust-toolchain.toml"]
+
+[test_entry]
+command = "cargo test --features shell-integration-tests"   # OPEN: .config/wt.toml pre-merge uses cargo insta test --test-runner nextest; no wrapper
+not_run_exit_code = 75   # OPEN: no test-guard in this repo; value is a placeholder, nothing returns it
+
+[control_files]
+paths = [".config/wt.toml", ".github/workflows/ci.yaml"]
+empty_reason = "unused when paths are listed"
