@@ -41,8 +41,8 @@ proof = "wt merge landed the commit on origin/main with every [[pre-merge]] gate
 [risky_paths]
 kept_data = ["src/config/**"]   # OPEN: no kept data store; user config is the nearest
 secrets_auth = ["src/llm.rs"]   # OPEN: commit-message LLM caller; no auth module exists
-safety_hooks = [".claude/**", ".pre-commit-config.yaml"]
-merge_deploy_gates = [".config/wt.toml", ".github/workflows/ci.yaml", ".github/workflows/release.yaml", "dist-workspace.toml"]
+safety_hooks = [".claude/**", ".pre-commit-config.yaml", ".claude-plugin/hooks/hooks.json", "src/commands/command_approval.rs"]
+merge_deploy_gates = ["src/commands/merge.rs", "src/commands/merge_regate.rs", ".config/wt.toml", ".github/workflows/ci.yaml", ".github/workflows/release.yaml", "dist-workspace.toml"]
 host_config = [".config/nextest.toml", "Taskfile.yaml", "rust-toolchain.toml"]
 
 [test_entry]
