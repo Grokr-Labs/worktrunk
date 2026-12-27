@@ -314,7 +314,7 @@ pub fn check_shape(repo: &Repository, base: &str, target: &str) -> anyhow::Resul
             )));
         }
     }
-    Ok(u32::try_from(shas.len()).context("commit count out of range")?)
+    u32::try_from(shas.len()).context("commit count out of range")
 }
 
 /// Stop a run that would squash a PR a rebase landing opened. The marker is in
@@ -821,7 +821,7 @@ fn put_with_retry(
                             attempt + 2
                         ))
                     );
-                    std::thread::sleep(delays[attempt]);
+                    std::thread::sleep(delays.get(attempt).copied().unwrap_or_default());
                     continue;
                 }
                 if gh_http_status(&e) == Some(409) {
