@@ -463,6 +463,22 @@ pub(crate) struct MergeArgs {
     #[arg(long = "no-commit", overrides_with = "commit")]
     pub(crate) no_commit: bool,
 
+    /// Land each commit on the target one-for-one
+    ///
+    /// Uses GitHub's rebase merge instead of a squash. Requires
+    /// `[merge] rebase-landing = true` in the target branch's `.config/wt.toml`,
+    /// a branch not yet on origin, and a clean tree; refuses without gated
+    /// hooks. Every commit must be a non-empty, non-merge commit.
+    #[arg(long = "rebase-landing")]
+    pub(crate) rebase_landing: bool,
+
+    /// Refuse unless the branch holds exactly N commits ahead of the target
+    ///
+    /// Checked after the pre-merge gates, so a gate that rewrites history
+    /// cannot change what lands.
+    #[arg(long = "expect-commits", value_name = "N", requires = "rebase_landing")]
+    pub(crate) expect_commits: Option<u32>,
+
     /// Force rebasing onto target
     #[arg(long, overrides_with = "no_rebase", hide = true)]
     pub(crate) rebase: bool,

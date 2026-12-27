@@ -1146,6 +1146,8 @@ fn handle_merge_command(args: MergeArgs) -> anyhow::Result<()> {
         yes: args.yes,
         stage: args.stage,
         no_fetch: args.no_fetch,
+        rebase_landing: args.rebase_landing,
+        expect_commits: args.expect_commits,
         format: args.format,
     })
 }

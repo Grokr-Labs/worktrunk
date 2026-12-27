@@ -16,6 +16,8 @@ use anyhow::{Context, anyhow};
 use worktrunk::git::Repository;
 use worktrunk::shell_exec::Cmd;
 
+use super::rebase_landing::{self, LandingReport, RebaseLanding, RebaseRequest};
+
 /// Snapshot of how local HEAD relates to `origin/<branch>`.
 ///
 /// Produced once per reconciliation run by [`classify_remote_state`].
@@ -111,7 +113,7 @@ pub fn fetch_origin_branch(repo: &Repository, branch: &str) -> anyhow::Result<()
     .map(|_| ())
 }
 
-fn count_commits(repo: &Repository, range: &str) -> anyhow::Result<u32> {
+pub(super) fn count_commits(repo: &Repository, range: &str) -> anyhow::Result<u32> {
     let out = repo.run_command(&["rev-list", "--count", range])?;
     out.trim()
         .parse::<u32>()
@@ -134,6 +136,10 @@ pub struct GatedHead {
     /// How many gate commands were not re-run because the paths the target
     /// advanced by cannot affect them (they passed on an earlier head).
     pub carried: usize,
+    /// The `origin/<target>` commit the gated head sits directly on. Set only
+    /// for a rebase landing, which lands the head's commits one-for-one onto
+    /// exactly this base and verifies that afterwards.
+    pub base: Option<String>,
 }
 
 impl GatedHead {
@@ -144,7 +150,14 @@ impl GatedHead {
             tree: rev_parse(repo, "HEAD^{tree}")?,
             gates,
             carried: 0,
+            base: None,
         })
+    }
+
+    /// Record the `origin/<target>` commit the gated head sits on.
+    pub fn with_base(mut self, base: String) -> Self {
+        self.base = Some(base);
+        self
     }
 
     /// Record that `carried` gate command(s) were skipped as unaffected.
@@ -198,7 +211,7 @@ fn foreign_commits(repo: &Repository, branch: &str) -> anyhow::Result<Vec<(Strin
 /// What wt had already done when it stopped on foreign commits, so the stop
 /// message states what actually happened.
 #[derive(Debug, Clone, Copy)]
-enum StopPoint {
+pub(super) enum StopPoint {
     /// Stopped before pushing: nothing reached origin.
     BeforePush,
     /// Stopped inside `land_pr`: the branch was pushed and PR `pr_number` is open.
@@ -230,7 +243,7 @@ pub fn ensure_no_foreign_commits(repo: &Repository, branch: &str) -> anyhow::Res
     ensure_no_foreign_commits_at(repo, branch, StopPoint::BeforePush)
 }
 
-fn ensure_no_foreign_commits_at(
+pub(super) fn ensure_no_foreign_commits_at(
     repo: &Repository,
     branch: &str,
     stop: StopPoint,
@@ -312,12 +325,49 @@ pub fn reconcile_and_push(
     squash_message: Option<&str>,
     gated: Option<&GatedHead>,
 ) -> anyhow::Result<ReconcileOutcome> {
+    reconcile_and_push_with(
+        repo,
+        branch,
+        target_branch,
+        auto_open_pr_if_missing,
+        draft,
+        squash_message,
+        gated,
+        None,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// [`reconcile_and_push`] with an optional rebase landing.
+///
+/// With `rebase`, GitHub lands the branch's commits one-for-one (`rebase`
+/// merge) instead of squashing, and the report says what landed. The branch must
+/// not be on origin yet and `gated` must carry its base; `squash_message` is
+/// ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_and_push_with(
+    repo: &Repository,
+    branch: &str,
+    target_branch: &str,
+    auto_open_pr_if_missing: bool,
+    draft: bool,
+    squash_message: Option<&str>,
+    gated: Option<&GatedHead>,
+    rebase: Option<&RebaseLanding>,
+) -> anyhow::Result<(ReconcileOutcome, Option<LandingReport>)> {
     // The tracking ref was just fetched by the classification.
-    let outcome_of: fn(u32) -> ReconcileOutcome = match classify_remote_state(repo, branch)? {
+    let state = classify_remote_state(repo, branch)?;
+    let outcome_of: fn(u32) -> ReconcileOutcome = match state {
         RemoteState::Absent => {
             repo.run_command(&["push", "-u", "origin", branch])
                 .context("initial push to origin failed")?;
             |pr_number| ReconcileOutcome::FirstPush { pr_number }
+        }
+        _ if rebase.is_some() => {
+            return Err(anyhow!(
+                "origin already holds '{branch}'; a rebase landing needs a branch name origin \
+has not seen. Nothing was pushed or merged."
+            ));
         }
         RemoteState::InSync => |pr_number| ReconcileOutcome::AlreadyPushed { pr_number },
         RemoteState::LocalAhead => {
@@ -354,11 +404,12 @@ pub fn reconcile_and_push(
             squash_message,
             head: &head,
             gated,
+            rebase,
         },
     )? {
-        FinalizeOutcome::Merged(pr_number) => Ok(outcome_of(pr_number)),
+        FinalizeOutcome::Merged(pr_number, report) => Ok((outcome_of(pr_number), report)),
         FinalizeOutcome::OpenedDraft(pr_number) => {
-            Ok(ReconcileOutcome::OpenedDraftPr { pr_number })
+            Ok((ReconcileOutcome::OpenedDraftPr { pr_number }, None))
         }
     }
 }
@@ -368,7 +419,7 @@ pub fn reconcile_and_push(
 /// an error, but it's not the same shape as the merged outcome either.
 enum FinalizeOutcome {
     /// PR exists and was squash-merged via the API.
-    Merged(u32),
+    Merged(u32, Option<LandingReport>),
     /// PR was newly auto-created as a draft; merge was skipped intentionally.
     OpenedDraft(u32),
 }
@@ -385,6 +436,8 @@ struct FinalizeRequest<'a> {
     head: &'a str,
     /// The gated head; `Some` posts the `wt/pre-merge` status, `None` posts none.
     gated: Option<&'a GatedHead>,
+    /// `Some` lands by rebase merge instead of squash.
+    rebase: Option<&'a RebaseLanding>,
 }
 
 /// Open (or find) a PR for `branch` targeting `target_branch`, squash-merge it
@@ -402,10 +455,20 @@ fn finalize_via_github(
 ) -> anyhow::Result<FinalizeOutcome> {
     let branch = req.branch;
     let target_branch = req.target_branch;
+    if let Some(rebase) = req.rebase {
+        return finalize_rebase(repo, req, rebase);
+    }
     let (pr_number, just_opened_draft) = match find_open_pr(repo, branch)? {
         Some(n) => (n, false),
         None if req.auto_open_pr_if_missing => (
-            open_pr(repo, branch, target_branch, req.draft, req.squash_message)?,
+            open_pr(
+                repo,
+                branch,
+                target_branch,
+                req.draft,
+                req.squash_message,
+                None,
+            )?,
             req.draft,
         ),
         None => {
@@ -435,7 +498,47 @@ and `auto_open_pr_if_missing` is disabled. Either open one manually \
             gated: req.gated,
         },
     )?;
-    Ok(FinalizeOutcome::Merged(pr_number))
+    Ok(FinalizeOutcome::Merged(pr_number, None))
+}
+
+/// The rebase-landing counterpart of [`finalize_via_github`]: the PR is opened
+/// fresh (the branch was never on origin), marked as a rebase landing, and
+/// landed by [`rebase_landing::land`].
+fn finalize_rebase(
+    repo: &Repository,
+    req: &FinalizeRequest<'_>,
+    rebase: &RebaseLanding,
+) -> anyhow::Result<FinalizeOutcome> {
+    let gated = req.gated.ok_or_else(|| {
+        anyhow!("a rebase landing needs gated hooks; nothing was pushed or merged")
+    })?;
+    if let Some(n) = find_open_pr(repo, req.branch)? {
+        return Err(anyhow!(
+            "PR #{n} is already open for '{}'; a rebase landing opens its own PR. Close it and \
+re-run `wt merge`.",
+            req.branch
+        ));
+    }
+    let pr_number = open_pr(
+        repo,
+        req.branch,
+        req.target_branch,
+        false,
+        None,
+        Some(rebase.commits),
+    )?;
+    let report = rebase_landing::land(
+        repo,
+        &RebaseRequest {
+            pr_number,
+            branch: req.branch,
+            target_branch: req.target_branch,
+            head: req.head,
+            gated,
+            landing: rebase,
+        },
+    )?;
+    Ok(FinalizeOutcome::Merged(pr_number, Some(report)))
 }
 
 /// Inputs to [`land_pr`].
@@ -469,6 +572,7 @@ fn land_pr(repo: &Repository, req: &LandRequest<'_>) -> anyhow::Result<()> {
             pr_number: req.pr_number,
         },
     )?;
+    rebase_landing::ensure_pr_not_marked(repo, req.branch)?;
     if let Some(gated) = req.gated {
         ensure_tree_is_gated(repo, req.head, gated)?;
         post_premerge_status(repo, req.head, gated)?;
@@ -513,7 +617,7 @@ remote branch '{}' (GitHub may have, if auto-delete is on) and did not remove th
 /// `--keep` aborts on uncommitted modifications to tracked files rather than
 /// discarding them. The fallback `update-ref` runs only when no worktree holds
 /// the branch (rare; bare repos with no default-branch worktree).
-fn advance_target_branch(repo: &Repository, target_branch: &str) -> anyhow::Result<()> {
+pub(super) fn advance_target_branch(repo: &Repository, target_branch: &str) -> anyhow::Result<()> {
     fetch_origin_branch(repo, target_branch)?;
     let new_ref = format!("refs/remotes/origin/{target_branch}");
 
@@ -625,13 +729,13 @@ fn squash_merge_api_args(
     args
 }
 
-fn is_hex_sha(s: &str) -> bool {
+pub(super) fn is_hex_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// DELETE the remote feature branch. Tolerates the branch already being gone
 /// (e.g., the squash-merge already deleted it via the repo's auto-delete setting).
-fn delete_remote_branch(repo: &Repository, branch: &str) -> anyhow::Result<()> {
+pub(super) fn delete_remote_branch(repo: &Repository, branch: &str) -> anyhow::Result<()> {
     match gh(repo, &["api", "-X", "DELETE", &branch_ref_api_path(branch)]) {
         Ok(_) => Ok(()),
         Err(e) if is_ref_already_gone(&e) => Ok(()),
@@ -650,7 +754,7 @@ fn is_ref_already_gone(e: &anyhow::Error) -> bool {
 /// HTTP status gh reported for a failed `gh api` call, if any. gh ends the
 /// message with `(HTTP <status>)`; a bare `409` elsewhere (PR number, repo
 /// name, URL) or a status-less failure such as a read timeout is not a status.
-fn gh_http_status(e: &anyhow::Error) -> Option<u16> {
+pub(super) fn gh_http_status(e: &anyhow::Error) -> Option<u16> {
     let stderr = &e.downcast_ref::<GhError>()?.stderr;
     stderr
         .rmatch_indices("(HTTP ")
@@ -706,17 +810,17 @@ Files that differ (expected -> squash):\n{}",
 
 /// GitHub REST API path for squash-merging a PR via `gh api`. `:owner` / `:repo`
 /// are gh placeholders resolved from the current repo's primary remote.
-fn pr_merge_api_path(pr_number: u32) -> String {
+pub(super) fn pr_merge_api_path(pr_number: u32) -> String {
     format!("repos/:owner/:repo/pulls/{pr_number}/merge")
 }
 
 /// GitHub REST API path for the git ref of a remote branch.
-fn branch_ref_api_path(branch: &str) -> String {
+pub(super) fn branch_ref_api_path(branch: &str) -> String {
     format!("repos/:owner/:repo/git/refs/heads/{branch}")
 }
 
 /// Tree of the clean three-way merge of `theirs` into `ours`.
-fn merge_tree(repo: &Repository, ours: &str, theirs: &str) -> anyhow::Result<String> {
+pub(super) fn merge_tree(repo: &Repository, ours: &str, theirs: &str) -> anyhow::Result<String> {
     Ok(repo
         .run_command(&["merge-tree", "--write-tree", ours, theirs])?
         .lines()
@@ -726,7 +830,7 @@ fn merge_tree(repo: &Repository, ours: &str, theirs: &str) -> anyhow::Result<Str
         .to_string())
 }
 
-fn rev_parse(repo: &Repository, rev: &str) -> anyhow::Result<String> {
+pub(super) fn rev_parse(repo: &Repository, rev: &str) -> anyhow::Result<String> {
     Ok(repo
         .run_command(&["rev-parse", "--verify", rev])
         .with_context(|| format!("failed to resolve {rev}"))?
@@ -734,11 +838,11 @@ fn rev_parse(repo: &Repository, rev: &str) -> anyhow::Result<String> {
         .to_string())
 }
 
-fn head_sha(repo: &Repository) -> anyhow::Result<String> {
+pub(super) fn head_sha(repo: &Repository) -> anyhow::Result<String> {
     rev_parse(repo, "HEAD")
 }
 
-fn find_open_pr(repo: &Repository, branch: &str) -> anyhow::Result<Option<u32>> {
+pub(super) fn find_open_pr(repo: &Repository, branch: &str) -> anyhow::Result<Option<u32>> {
     let out = gh(
         repo,
         &[
@@ -775,7 +879,12 @@ fn open_pr(
     target_branch: &str,
     draft: bool,
     squash_message: Option<&str>,
+    rebase_commits: Option<u32>,
 ) -> anyhow::Result<u32> {
+    if let Some(commits) = rebase_commits {
+        let (title, body) = rebase_landing::pr_text(repo, branch, target_branch, commits)?;
+        return create_pr(repo, branch, target_branch, false, &title, &body);
+    }
     // Prefer the locally generated squash message (subject + body) when present;
     // it's what the server-side squash will use as the commit message. Fall back
     // to the HEAD subject + a generic body otherwise.
@@ -790,6 +899,17 @@ will be collapsed into one commit on `{target_branch}` by the server-side squash
         }
         None => (commit_subject(repo, "HEAD")?, default_body),
     };
+    create_pr(repo, branch, target_branch, draft, &title, &body)
+}
+
+fn create_pr(
+    repo: &Repository,
+    branch: &str,
+    target_branch: &str,
+    draft: bool,
+    title: &str,
+    body: &str,
+) -> anyhow::Result<u32> {
     let mut args = vec!["pr", "create"];
     if draft {
         args.push("--draft");
@@ -800,16 +920,16 @@ will be collapsed into one commit on `{target_branch}` by the server-side squash
         "--head",
         branch,
         "--title",
-        &title,
+        title,
         "--body",
-        &body,
+        body,
     ]);
     let out = gh(repo, &args)?;
     parse_pr_number_from_url(&out)
         .with_context(|| format!("failed to parse PR number from gh output: {out:?}"))
 }
 
-fn commit_subject(repo: &Repository, commit: &str) -> anyhow::Result<String> {
+pub(super) fn commit_subject(repo: &Repository, commit: &str) -> anyhow::Result<String> {
     Ok(repo
         .run_command(&["log", "-1", "--format=%s", commit])?
         .trim()
@@ -830,7 +950,7 @@ fn parse_pr_number_from_url(url_or_number: &str) -> Option<u32> {
 /// Invoke `gh` with `args`, returning stdout. Routes through `shell_exec::Cmd`
 /// so the invocation participates in the usual worktrunk logging + concurrency
 /// semaphore (`gh` is not part of git and doesn't go through `repo.run_command`).
-fn gh(repo: &Repository, args: &[&str]) -> anyhow::Result<String> {
+pub(super) fn gh(repo: &Repository, args: &[&str]) -> anyhow::Result<String> {
     let cwd = repo.current_worktree().root()?;
     let output = Cmd::new("gh")
         .args(args.iter().map(|s| (*s).to_string()))
@@ -919,7 +1039,11 @@ fn premerge_status_description(gates: usize, carried: usize) -> String {
 ///
 /// The merge is squash-merged from `sha`, so the status on it is the claim that
 /// the merged content passed the gates.
-fn ensure_tree_is_gated(repo: &Repository, sha: &str, gated: &GatedHead) -> anyhow::Result<()> {
+pub(super) fn ensure_tree_is_gated(
+    repo: &Repository,
+    sha: &str,
+    gated: &GatedHead,
+) -> anyhow::Result<()> {
     let tree = rev_parse(repo, &format!("{sha}^{{tree}}"))?;
     if tree == gated.tree {
         return Ok(());
@@ -937,7 +1061,11 @@ current branch.",
 /// passed on that exact head and before the squash-merge, so a ruleset requiring
 /// the context admits the merge. A failure is an error: merging without the
 /// status would be refused by that ruleset anyway, and a silent skip would hide it.
-fn post_premerge_status(repo: &Repository, sha: &str, gated: &GatedHead) -> anyhow::Result<()> {
+pub(super) fn post_premerge_status(
+    repo: &Repository,
+    sha: &str,
+    gated: &GatedHead,
+) -> anyhow::Result<()> {
     let path = format!("repos/:owner/:repo/statuses/{sha}");
     let context = format!("context={PREMERGE_STATUS_CONTEXT}");
     let description = format!(
@@ -980,7 +1108,7 @@ const RULESET_REMEDY: &str = "wt gates merges locally and runs no CI. Move those
 /// different fault (and a different fix) from gates that never ran.
 ///
 /// Classified on stderr text, not the HTTP status: a draft PR is also a 405.
-fn classify_ruleset_refusal(stderr: &str, status_posted: bool) -> Option<String> {
+pub(super) fn classify_ruleset_refusal(stderr: &str, status_posted: bool) -> Option<String> {
     let checks = required_status_checks(stderr);
     if checks.iter().any(|c| c == PREMERGE_STATUS_CONTEXT) {
         if status_posted {
@@ -1046,9 +1174,9 @@ fn required_status_checks(stderr: &str) -> Vec<String> {
 /// A failed `gh` invocation. Typed so callers can inspect stderr (never the
 /// argument list, which may contain hex that looks like an HTTP status).
 #[derive(Debug)]
-struct GhError {
-    args: String,
-    stderr: String,
+pub(super) struct GhError {
+    pub(super) args: String,
+    pub(super) stderr: String,
 }
 
 impl std::fmt::Display for GhError {

@@ -83,6 +83,7 @@
 
 pub(crate) mod hooks;
 mod push;
+pub(crate) mod rebase_landing;
 mod remote_reconcile;
 mod resolve;
 mod switch;
@@ -90,9 +91,10 @@ mod types;
 
 // Re-export public types and functions
 pub use push::{handle_no_ff_merge, handle_push};
+pub use rebase_landing::LandingReport;
 pub use remote_reconcile::{
     GatedHead, ensure_gh_auth, ensure_no_foreign_commits, fetch_origin_branch, origin_has_branch,
-    reconcile_and_push,
+    reconcile_and_push, reconcile_and_push_with,
 };
 // `ReconcileOutcome` is exposed for downstream consumers (future subcommands /
 // external integrators). `handle_merge` itself doesn't inspect the variant —

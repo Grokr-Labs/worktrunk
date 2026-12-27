@@ -1017,6 +1017,10 @@ pub enum WorktrunkError {
     CommandNotApproved,
     /// Error already displayed, just exit with given code (silent error)
     AlreadyDisplayed { exit_code: i32 },
+    /// A rebase landing reached GitHub and then failed. The exit code tells a
+    /// caller what is on the target: 3 = landed but the verification failed
+    /// (hold marker written), 4 = landed and verified but cleanup failed.
+    Landing { exit_code: i32, message: String },
 }
 
 impl std::fmt::Display for WorktrunkError {
@@ -1054,6 +1058,7 @@ impl std::fmt::Display for WorktrunkError {
             WorktrunkError::AlreadyDisplayed { .. } => {
                 Ok(()) // error already shown via output functions
             }
+            WorktrunkError::Landing { message, .. } => write!(f, "{}", error_message(message)),
         }
     }
 }
@@ -1071,6 +1076,7 @@ pub fn exit_code(err: &anyhow::Error) -> Option<i32> {
         WorktrunkError::HookCommandFailed { exit_code, .. } => *exit_code,
         WorktrunkError::CommandNotApproved => None,
         WorktrunkError::AlreadyDisplayed { exit_code } => Some(*exit_code),
+        WorktrunkError::Landing { exit_code, .. } => Some(*exit_code),
     })
 }
 

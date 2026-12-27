@@ -18,9 +18,9 @@ use super::repository_ext::{
     RepositoryCliExt, check_not_default_branch, compute_integration_reason, is_primary_worktree,
 };
 use super::worktree::{
-    GatedHead, MergeOperations, ReconcileOutcome, RemoveResult, ensure_gh_auth,
+    GatedHead, LandingReport, MergeOperations, ReconcileOutcome, RemoveResult, ensure_gh_auth,
     ensure_no_foreign_commits, fetch_origin_branch, handle_no_ff_merge, handle_push,
-    origin_has_branch, path_mismatch, reconcile_and_push,
+    origin_has_branch, path_mismatch, rebase_landing, reconcile_and_push, reconcile_and_push_with,
 };
 use worktrunk::git::BranchDeletionMode;
 
@@ -49,6 +49,11 @@ pub struct MergeOptions<'a> {
     /// resolves to the existing remote-tracking ref; the user must trust that the
     /// cached `refs/remotes/<remote>/<target>` is current.
     pub no_fetch: bool,
+    /// `--rebase-landing`: land the branch's commits one-for-one through GitHub's
+    /// rebase merge instead of squashing them.
+    pub rebase_landing: bool,
+    /// `--expect-commits N`: refuse unless exactly N commits would land.
+    pub expect_commits: Option<u32>,
     /// Output format (text or json).
     pub format: crate::cli::SwitchFormat,
 }
@@ -107,6 +112,8 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
         yes,
         stage,
         no_fetch,
+        rebase_landing,
+        expect_commits,
         ..
     } = opts;
 
@@ -175,6 +182,24 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
         // Before approvals, commits and gates: a missing login must not cost a gate run.
         ensure_gh_auth(repo)?;
     }
+    if rebase_landing {
+        // Every refusal that needs no gate result comes before approvals, the
+        // auto-commit, the gates and the push.
+        rebase_landing::refuse_unless_ready(
+            repo,
+            &rebase_landing::Preflight {
+                branch: &current_branch,
+                target_branch: &target_branch,
+                publish,
+                gated: verify,
+                draft: resolved.merge.draft(),
+                auto_open_pr_if_missing: resolved.merge.auto_open_pr_if_missing(),
+            },
+        )?;
+    } else if publish && origin_has_branch(repo, &current_branch)? {
+        // A PR a rebase landing opened must not be squashed by a plain run.
+        rebase_landing::ensure_pr_not_marked(repo, &current_branch)?;
+    }
     let squash_enabled = squash && commit && !publish;
 
     // Collect and approve all commands upfront for batch permission request
@@ -193,6 +218,9 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     } else {
         verify
     };
+    if rebase_landing && !verify {
+        return Err(rebase_landing::refuse_ungated());
+    }
 
     // Handle uncommitted changes (skip if --no-commit) - track whether commit occurred
     let committed = if commit && current_wt.is_dirty()? {
@@ -282,6 +310,9 @@ ruleset requiring it will refuse the merge"
         ledger = Some(GateLedger::load(repo)?);
     }
     if publish && !origin_target_is_current(repo, &target_branch)? {
+        if rebase_landing {
+            return Err(rebase_landing::stale_branch(&target_branch));
+        }
         rebased |= bring_in_origin_target(repo, &current_branch, &target_branch, rebase)?;
     }
     // Remote reconciliation: push the feature branch to origin and let the
@@ -292,6 +323,7 @@ ruleset requiring it will refuse the merge"
     // post-merge hooks below STILL run (BRW-XZZCYC). Only an OpenedDraftPr
     // short-circuits, because no merge happened.
     let mut gated: Option<GatedHead> = None;
+    let mut landing_report: Option<LandingReport> = None;
     let mut attempt = 1;
     let outcome = loop {
         if publish {
@@ -332,7 +364,35 @@ ruleset requiring it will refuse the merge"
         if !publish {
             break None;
         }
-        if origin_target_is_current(repo, &target_branch)? {
+        let target_current = origin_target_is_current(repo, &target_branch)?;
+        if rebase_landing {
+            // The queue may have advanced the target while the gates ran: refuse
+            // instead of bringing it in, so what lands is what was gated.
+            if !target_current {
+                return Err(rebase_landing::stale_branch(&target_branch));
+            }
+            let (gated_head, request) = rebase_landing_request(
+                repo,
+                &target_branch,
+                expect_commits,
+                gated.as_ref(),
+                json_mode,
+            )?;
+            gated = Some(gated_head);
+            let (outcome, report) = reconcile_and_push_with(
+                repo,
+                &current_branch,
+                &target_branch,
+                resolved.merge.auto_open_pr_if_missing(),
+                resolved.merge.draft(),
+                None,
+                gated.as_ref(),
+                Some(&request),
+            )?;
+            landing_report = report;
+            break Some(outcome);
+        }
+        if target_current {
             // The message becomes the PR title/body and the provider's squash
             // commit message. It is generated here, once, because only now is
             // origin/<target> fetched and contained in HEAD: measured against the
@@ -379,11 +439,16 @@ origin/{target_branch} settles."
             );
             return Ok(());
         }
+        let landed_by = if landing_report.is_some() {
+            "rebase-merge"
+        } else {
+            "squash-merge"
+        };
         eprintln!(
             "{}",
-            info_message(
-                "Provider completed the squash-merge; skipping the redundant local merge."
-            )
+            info_message(format!(
+                "Provider completed the {landed_by}; skipping the redundant local merge."
+            ))
         );
         if let Some(pr_number) = squash_pr_number(&outcome) {
             emit_post_merge_summary(repo, &target_branch, pr_number);
@@ -521,10 +586,52 @@ origin/{target_branch} settles."
             "rebased": rebased,
             "removed": removed,
         });
+        let mut output = output;
+        if let Some(report) = &landing_report {
+            output["landing"] = serde_json::json!(report.landing);
+            output["pr"] = serde_json::json!(report.pr);
+            output["landed"] = serde_json::json!(report.landed);
+        }
         println!("{}", serde_json::to_string_pretty(&output)?);
     }
 
     Ok(())
+}
+
+/// The gated head with its base, and the landing request, for a rebase landing.
+///
+/// Called once the gates passed on a head that contains the current
+/// `origin/<target>`. Refuses an ungated head, a run in which no gate ran, a
+/// branch shape a rebase cannot land and an `--expect-commits` that disagrees.
+fn rebase_landing_request(
+    repo: &Repository,
+    target_branch: &str,
+    expect_commits: Option<u32>,
+    gated: Option<&GatedHead>,
+    emit_json: bool,
+) -> anyhow::Result<(GatedHead, rebase_landing::RebaseLanding)> {
+    let gated = gated.ok_or_else(rebase_landing::refuse_ungated)?;
+    if gated.gates == 0 {
+        return Err(rebase_landing::refuse_no_gates());
+    }
+    let commits = rebase_landing::check_shape(repo, target_branch)?;
+    if let Some(expected) = expect_commits
+        && expected != commits
+    {
+        return Err(rebase_landing::refuse_count(expected, commits));
+    }
+    let base = repo
+        .run_command(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/origin/{target_branch}"),
+        ])?
+        .trim()
+        .to_string();
+    Ok((
+        gated.clone().with_base(base),
+        rebase_landing::RebaseLanding { commits, emit_json },
+    ))
 }
 
 /// How many times the pre-merge gates may run while the target keeps moving.
