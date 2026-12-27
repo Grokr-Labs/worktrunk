@@ -1,0 +1,91 @@
+# .brw/delivery.toml for worktrunk (project WT): the hard fork at github.com/Grokr-Labs/worktrunk,
+# deployed as ~/.cargo/bin/wt on grunkle, grokrlabs and grokr. Never Homebrew.
+project = "WT"
+merge_host = "grokrlabs"   # OPEN: which host runs wt merge is not in the repo; the brAInwrap lane that builds this fork works on grokrlabs. The deploy is not tied to it: the tracker runs scripts/fleet-install.sh on grunkle
+read_only_access = "git read of origin (github.com/Grokr-Labs/worktrunk) and `wt --version` on each host over ssh from grunkle"
+outside_dependencies = ["GitHub (origin remote, Actions, Releases, the squash merge of a landed PR)", "crates.io (cargo build --locked)", "ssh from grunkle to grokrlabs and grokr as the server user"]
+narrow_line_paths = [
+  ".config/wt.toml",
+  ".github/workflows/release.yaml",
+  "src/commands/merge.rs",   # wt merge is the gate every repo in the fleet passes through
+  "scripts/fleet-install.sh",
+  "scripts/fleet-install-host.sh",
+  "dist-workspace.toml",
+]
+containment_step = "none: a CLI has no process to stop; scripts/fleet-install-host.sh keeps the binary in place as ~/.cargo/bin/wt.previous during the swap (wt.last-good keeps the last older build after a good install) and puts it back when the read-back fails"
+
+[repository]
+remote = "github.com/Grokr-Labs/worktrunk"   # a fork; Cargo.toml repository = github.com/max-sixty/worktrunk is the upstream
+target_branch = "main"
+
+[deploy]
+mechanism = "command"
+command = "scripts/fleet-install.sh"
+host = "grunkle"
+restarts_tracker = false
+normal_seconds = 1200
+put_back = "scripts/fleet-install-host.sh puts the binary that was in place (~/.cargo/bin/wt.previous) back on a host whose read-back does not show the deployed commit"
+outcome_file = "target/deploy-outcome"
+
+[running_system]
+description = "The wt command line tool at ~/.cargo/bin/wt on grunkle, grokrlabs and grokr; there is no server"
+address = "none"
+
+[[targets]]
+name = "grunkle"
+commit_reading = "wt --version on grunkle, read by scripts/fleet-install.sh --check"
+health_check = "wt list and wt switch --create run in a scratch repo before the binary is placed"
+
+[[targets]]
+name = "grokrlabs"
+commit_reading = "wt --version on grokrlabs over ssh from grunkle, read by scripts/fleet-install.sh --check"
+health_check = "wt list and wt switch --create run in a scratch repo before the binary is placed"
+
+[[targets]]
+name = "grokr"
+commit_reading = "wt --version on grokr over ssh from grunkle, read by scripts/fleet-install.sh --check"
+health_check = "wt list and wt switch --create run in a scratch repo before the binary is placed"
+
+[scenarios]
+dir = ".brw/scenarios"
+
+[[scenario]]
+name = "hosts-read-back"
+file = ".brw/scenarios/hosts-read-back.toml"
+always_run = true
+runs_on = "live"
+timeout_seconds = 120
+integrity = true
+
+[isolated_runtime]
+description = "The integration tests build throwaway git repos and worktrees under temp dirs; no shared state is touched"
+start = "cargo test --features shell-integration-tests"   # OPEN: confirm no live ~/.config/worktrunk is read
+
+[revert]
+path = "git revert of the merge commit on a branch made with wt switch --create, merged through wt merge and the same gates; the deploy that follows is scripts/fleet-install.sh"
+
+[done]
+empty_reason = "unused when stages are listed"
+
+[[done.stages]]
+name = "merged"
+proof = "wt merge landed the commit on origin/main with every [[pre-merge]] gate in .config/wt.toml passing"
+
+[[done.stages]]
+name = "deployed"
+proof = "scripts/fleet-install.sh --check <merge commit> reports that commit on grunkle, grokrlabs and grokr and exits 0"
+
+[risky_paths]
+kept_data = ["src/config/**"]   # OPEN: no kept data store; user config is the nearest
+secrets_auth = ["src/llm.rs"]   # OPEN: commit-message LLM caller; no auth module exists
+safety_hooks = [".claude/**", ".pre-commit-config.yaml", ".claude-plugin/hooks/hooks.json", "src/commands/command_approval.rs"]
+merge_deploy_gates = ["scripts/fleet-install.sh", "scripts/fleet-install-host.sh", "src/commands/merge.rs", "src/commands/merge_regate.rs", ".config/wt.toml", ".github/workflows/ci.yaml", ".github/workflows/release.yaml", "dist-workspace.toml"]
+host_config = [".config/nextest.toml", "Taskfile.yaml", "rust-toolchain.toml"]
+
+[test_entry]
+command = "cargo test --features shell-integration-tests"   # OPEN: .config/wt.toml pre-merge uses cargo insta test --test-runner nextest; no wrapper
+not_run_exit_code = 75   # OPEN: this fork has no test guard, so nothing returns 75 and a not-run is never reported as one; the value only satisfies the contract
+
+[control_files]
+paths = [".config/wt.toml", ".github/workflows/ci.yaml"]
+empty_reason = "unused when paths are listed"
