@@ -373,6 +373,14 @@ ruleset requiring it will refuse the merge"
                 &|source, name| plan.keeps(source, name),
             )?;
             let gated_head = GatedHead::at_head(repo, ran)?.with_carried(plan.skipped_count());
+            if rebase_landing && gated_head.commit != head {
+                // The status and the PUT bind to the commit the gates started on;
+                // a gate that commits would land something nobody reviewed.
+                return Err(rebase_landing::refuse_gate_moved_head(
+                    head,
+                    &gated_head.commit,
+                ));
+            }
             // Record the head the gates ran on, not the one after them: a gate may
             // commit, and the next pass must see that commit as a change.
             ledger.record(&plan, base.as_deref(), head);

@@ -842,24 +842,29 @@ fn a_retry_after_the_first_put_landed_reads_the_merged_state(repo: TestRepo) {
 }
 
 #[rstest]
-fn a_base_that_moves_between_retries_stops_retrying_and_abandons(repo: TestRepo) {
+fn a_base_that_moves_between_retries_without_our_commits_is_unknown_not_abandoned(repo: TestRepo) {
     let s = landing_scenario(repo, true, &gated());
 
-    // The first PUT fails without landing, and the base moves before the retry.
+    // The first PUT fails and the base moves before the retry. The PR reads as
+    // unmerged, but the target now holds a commit that is not this landing: the
+    // outcome cannot be proven either way, so nothing is closed or deleted.
     let out = s.land(
         Land::default()
             .env("LAND_FAILS", "99")
             .env("LAND_MOVE_AFTER_FIRST_PUT", "1"),
     );
 
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(5), "stderr: {}", stderr(&out));
     assert_eq!(
         s.put_calls(),
         1,
         "no retry onto a moved base: {:?}",
         s.calls()
     );
-    assert!(s.closed_pr());
+    assert!(!s.closed_pr(), "PR left alone: {:?}", s.calls());
+    assert!(s.origin_has("feature"), "branch left alone");
+    let marker = std::fs::read_to_string(s.hold_marker()).expect("marker kept");
+    assert!(marker.contains("UNKNOWN"), "{marker}");
 }
 
 #[rstest]
@@ -1147,4 +1152,20 @@ fn a_message_that_differs_only_in_trailing_blank_lines_is_a_mismatch(repo: TestR
         "{}",
         stderr(&out)
     );
+}
+
+#[rstest]
+fn a_gate_that_commits_refuses_before_the_push(repo: TestRepo) {
+    // The tree stays clean, so only the HEAD comparison can see this.
+    let s = landing_scenario(
+        repo,
+        true,
+        &gated_config("echo g > g.txt && git add g.txt && git commit -qm gate-commit"),
+    );
+    let before = s.git_in_wt(&["rev-parse", "HEAD"]);
+
+    let out = s.land(Land::default());
+
+    s.assert_nothing_happened(&out, "moved HEAD");
+    assert_ne!(s.git_in_wt(&["rev-parse", "HEAD"]), before);
 }

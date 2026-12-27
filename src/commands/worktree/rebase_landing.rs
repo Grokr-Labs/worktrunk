@@ -208,6 +208,14 @@ command",
     )
 }
 
+/// Refusal when a pre-merge gate moved HEAD (committed, reset or rebased).
+pub fn refuse_gate_moved_head(before: &str, after: &str) -> anyhow::Error {
+    refusal(&format!(
+        "a pre-merge gate moved HEAD from {before} to {after}; the commit the gates started on \
+is the one that would be reviewed and bound, so make the gates leave history alone"
+    ))
+}
+
 /// Refusal when `--expect-commits` disagrees with the branch.
 pub fn refuse_count(expected: u32, actual: u32) -> anyhow::Error {
     refusal(&format!(
@@ -496,12 +504,24 @@ fn target_already_holds_landing(
     if tip == base {
         return Ok(None);
     }
+    // The target moved. Only a tip that carries exactly this landing is proof of
+    // it; anything else (another landing, or ours altered) leaves the outcome
+    // unknown, so the caller keeps the marker instead of abandoning.
     let v = verify_landing(repo, base, &tip, req.head, req.landing.commits).on_target(
         repo,
         req.target_branch,
         &tip,
     );
-    Ok(v.passed().then_some(tip))
+    if v.passed() {
+        Ok(Some(tip))
+    } else {
+        Err(anyhow!(
+            "origin/{} moved from {base} to {tip}, and the new tip does not carry this \
+landing ({}), so the PR may or may not have landed",
+            req.target_branch,
+            v.describe().replace('\n', "; ")
+        ))
+    }
 }
 
 /// The PUT failed and GitHub's answer about the PR could not be read: neither
