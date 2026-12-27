@@ -1,0 +1,7 @@
+# Always run at each deploy. Steps are read by the scenario runner.
+name = "hosts-read-back"
+steps = [
+  "scripts/fleet-install.sh --check <merge commit> prints a reading for grokrlabs, grokr and grunkle",
+  "every reading names the merge commit just deployed (a bare tag counts when it resolves to that commit) and none ends -dirty",
+  "the command exits 0 only when all three hosts report that commit",
+]
