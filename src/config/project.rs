@@ -209,6 +209,33 @@ pub struct ProjectConfig {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub pre_merge_paths: BTreeMap<String, Vec<String>>,
+
+    /// Project-level merge settings (a different table from the user config's
+    /// `[merge]`, which holds personal preferences).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub merge: ProjectMergeConfig,
+}
+
+/// `[merge]` in the project's `.config/wt.toml`.
+///
+/// Only keys that describe what the repository allows live here; personal
+/// merge preferences stay in the user config.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, JsonSchema)]
+pub struct ProjectMergeConfig {
+    /// Allow `wt merge --rebase-landing`: land each commit of the branch on the
+    /// target one-for-one through GitHub's rebase merge instead of squashing.
+    ///
+    /// `wt merge` reads this from the target branch's committed
+    /// `.config/wt.toml` (`origin/<target>`), never from the branch being
+    /// merged, so a branch cannot switch it on for itself. The repository must
+    /// also allow rebase merging on GitHub.
+    ///
+    /// ```toml
+    /// [merge]
+    /// rebase-landing = true
+    /// ```
+    #[serde(default, rename = "rebase-landing", skip_serializing_if = "is_default")]
+    pub rebase_landing: bool,
 }
 
 impl ProjectConfig {

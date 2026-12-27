@@ -463,6 +463,28 @@ pub(crate) struct MergeArgs {
     #[arg(long = "no-commit", overrides_with = "commit")]
     pub(crate) no_commit: bool,
 
+    /// Land each commit on the target one-for-one
+    ///
+    /// Uses GitHub's rebase merge instead of a squash. Requires
+    /// `[merge] rebase-landing = true` in the target branch's `.config/wt.toml`,
+    /// a branch not yet on origin, and a clean tree; refuses without gated
+    /// hooks. Every commit must be a non-empty, non-merge commit.
+    ///
+    /// Exit codes: 3 when the PR landed but the landed commits did not verify
+    /// (a hold marker is written under the git directory and blocks further
+    /// landings until removed); 4 when it landed and verified but a later step
+    /// failed; 5 when wt could not tell whether it landed. A failing gate or
+    /// hook exits 1, never 3, 4 or 5.
+    #[arg(long = "rebase-landing")]
+    pub(crate) rebase_landing: bool,
+
+    /// Refuse unless the branch holds exactly N commits ahead of the target
+    ///
+    /// Checked after the pre-merge gates, so a gate that rewrites history
+    /// cannot change what lands.
+    #[arg(long = "expect-commits", value_name = "N", requires = "rebase_landing")]
+    pub(crate) expect_commits: Option<u32>,
+
     /// Force rebasing onto target
     #[arg(long, overrides_with = "no_rebase", hide = true)]
     pub(crate) rebase: bool,
@@ -517,7 +539,10 @@ pub(crate) struct MergeArgs {
 
     /// Output format
     ///
-    /// JSON prints structured result to stdout after merge completes.
+    /// JSON prints structured result to stdout after merge completes: one
+    /// document. With `--rebase-landing` it adds `landing`, `pr`, `base`, `tip`
+    /// and `landed` (gated commit to landed commit). When the run exits 3, 4 or
+    /// 5 the document is still printed, with `verified` or `error` set.
     #[arg(long, default_value = "text", help_heading = "Automation")]
     pub(crate) format: SwitchFormat,
 }
@@ -2147,6 +2172,17 @@ worker-test = ["worker/**", "lib/services.toml"]
 wt reads `[pre-merge-paths]` from the merge target's committed `.config/wt.toml` (`origin/<target>`), never from the branch being merged. A branch that adds, narrows or removes the section has no effect on its own merge; the change applies to merges after it lands. A target with no `[pre-merge-paths]` section skips nothing: every gate re-runs.
 
 A gate with no entry, an unnamed gate, a user-config gate, and a gate whose name is shared by more than one project gate always re-run. Every gate re-runs when the incoming commits change `.config/wt.toml`. The first run of every `wt merge` runs every gate. An empty list, an invalid glob, an absolute path, a `..` component or a leading `!` or `:` in the target's table, or a target config that does not parse, stops `wt merge` before the gates run (or, if the target changes mid-merge, before anything is pushed). An entry naming no gate draws a warning and is ignored.
+
+## Rebase landing
+
+`wt merge --rebase-landing` lands the branch's commits one-for-one through GitHub's rebase merge instead of squashing them. The project opts in on the merge target:
+
+```toml
+[merge]
+rebase-landing = true
+```
+
+wt reads the key from the target's committed `.config/wt.toml` (`origin/<target>`), never from the branch, so a branch cannot switch it on for itself. The repository must also allow rebase merging on GitHub.
 
 ## Dev server URL
 

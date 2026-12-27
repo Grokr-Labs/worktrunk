@@ -6,6 +6,7 @@ info:
     - merge
     - "--help-md"
   env:
+    CLAUDE_AGENT_ID: ""
     CLICOLOR_FORCE: "1"
     COLUMNS: "500"
     GIT_EDITOR: ""
@@ -17,15 +18,19 @@ info:
     SHELL: ""
     TERM: alacritty
     WORKTRUNK_APPROVALS_PATH: /nonexistent/test/approvals.toml
+    WORKTRUNK_BIN: ""
     WORKTRUNK_CONFIG_PATH: /nonexistent/test/config.toml
     WORKTRUNK_SYSTEM_CONFIG_PATH: /etc/xdg/worktrunk/config.toml
+    WORKTRUNK_TEST_ASSUME_TTY: "1"
     WORKTRUNK_TEST_CLAUDE_INSTALLED: "0"
     WORKTRUNK_TEST_DELAYED_STREAM_MS: "-1"
     WORKTRUNK_TEST_EPOCH: "1735776000"
+    WORKTRUNK_TEST_NORMAL_PRIORITY: "1"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
     WORKTRUNK_TEST_SKIP_URL_HEALTH_CHECK: "1"
+    WT_HOOK_CONTEXT: ""
 ---
 success: true
 exit_code: 0
@@ -48,6 +53,18 @@ Options:
 
       --no-commit
           Skip commit and squash
+
+      --rebase-landing
+          Land each commit on the target one-for-one
+          
+          Uses GitHub's rebase merge instead of a squash. Requires [merge] rebase-landing = true in the target branch's .config/wt.toml, a branch not yet on origin, and a clean tree; refuses without gated hooks. Every commit must be a non-empty, non-merge commit.
+          
+          Exit codes: 3 when the PR landed but the landed commits did not verify (a hold marker is written under the git directory and blocks further landings until removed); 4 when it landed and verified but a later step failed; 5 when wt could not tell whether it landed. A failing gate or hook exits 1, never 3, 4 or 5.
+
+      --expect-commits <N>
+          Refuse unless the branch holds exactly N commits ahead of the target
+          
+          Checked after the pre-merge gates, so a gate that rewrites history cannot change what lands.
 
       --no-rebase
           Skip rebase (fail if not already rebased)
@@ -82,7 +99,7 @@ Automation:
       --format <FORMAT>
           Output format
           
-          JSON prints structured result to stdout after merge completes.
+          JSON prints structured result to stdout after merge completes: one document. With --rebase-landing it adds landing, pr, base, tip and landed (gated commit to landed commit). When the run exits 3, 4 or 5 the document is still printed, with verified or error set.
 
           Possible values:
           - text: Human-readable text output
