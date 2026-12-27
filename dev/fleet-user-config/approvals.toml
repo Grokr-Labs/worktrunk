@@ -19,3 +19,24 @@ approved-commands = [
     "ssh grokrlabs.local 'cd ~/repos/pwm-os/worker && node dist/client.js pipeline-stop 2>/dev/null; sleep 2; node dist/client.js pipeline-start' 2>/dev/null || true",
     "ssh grokrlabs.local 'cd ~/repos/pwm-os/worker && node dist/client.js probe-scheduler-stop 2>/dev/null; sleep 2; node dist/client.js probe-scheduler-start' 2>/dev/null || true",
 ]
+
+[projects."github.com/JonathanWorks/brainwrap"]
+approved-commands = [
+    "wt step copy-ignored",
+    "test -d node_modules || pnpm install --frozen-lockfile",
+    "test -d out || pnpm build",
+    "pnpm vitest run",
+    "scripts/gen-ts-types.sh",
+    "scripts/tests/test-tsconfig-stale-stub.sh",
+    "plugin/spec/check-spec.sh",
+    "plugin/spec/check-parity.sh",
+    "plugin/spec/generate-adapters.sh",
+    "plugin/spec/check-tracked.sh",
+]
+
+[projects."github.com/JonathanWorks/novulis"]
+approved-commands = [
+    "git push -u origin HEAD || true",
+    "git push -u origin HEAD",
+    "git fetch origin && git pull origin main",
+]
