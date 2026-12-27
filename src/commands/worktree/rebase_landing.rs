@@ -117,6 +117,7 @@ pub struct Preflight<'a> {
 /// failure names what to change and states that nothing was pushed or merged.
 pub fn refuse_unless_ready(repo: &Repository, p: &Preflight<'_>) -> anyhow::Result<()> {
     let target = p.target_branch;
+    refuse_while_held(repo)?;
     if !p.publish {
         return Err(refusal(
             "it publishes through GitHub, and this merge does not (`push_to_origin` is off, \
@@ -159,6 +160,28 @@ or was not reported)",
         ));
     }
     Ok(())
+}
+
+/// Refuse while a hold marker exists. Only the operator removes it, after
+/// understanding the landing it records. A marker that cannot be read counts as
+/// present. Plain (squash) merges are not stopped.
+fn refuse_while_held(repo: &Repository) -> anyhow::Result<()> {
+    let path = hold_marker_path(repo);
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => {
+            eprintln!("{}", error_message(contents.trim_end()));
+            Err(refusal(&format!(
+                "a previous rebase landing did not verify and is on hold ({}); land nothing \
+until it is understood, then remove that file yourself",
+                path.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(refusal(&format!(
+            "the hold marker {} could not be read ({e}); treating it as present",
+            path.display()
+        ))),
+    }
 }
 
 /// Refusal for a run whose gates are off or were declined.
@@ -337,7 +360,7 @@ pub(super) fn land(repo: &Repository, req: &RebaseRequest<'_>) -> anyhow::Result
         return Err(abandon(repo, req, e));
     }
 
-    let tip = match put_with_retry(repo, req) {
+    let tip = match put_with_retry(repo, req, base) {
         Ok(tip) => tip,
         Err(put_error) => match merged_tip(repo, req.pr_number) {
             Ok(Some(tip)) => {
@@ -423,13 +446,18 @@ fn before_put(repo: &Repository, req: &RebaseRequest<'_>, base: &str) -> anyhow:
     ensure_tree_is_gated(repo, req.head, req.gated)?;
     post_premerge_status(repo, req.head, req.gated)?;
     // Last, so nothing slow sits between this read and the PUT.
-    fetch_origin_branch(repo, req.target_branch)?;
-    let current = rev_parse(repo, &format!("origin/{}", req.target_branch))?;
+    ensure_base_unmoved(repo, req.target_branch, base)
+}
+
+/// Re-fetch `origin/<target>` and refuse if it is no longer the base the gates
+/// ran on. Runs before the first PUT and again before every retry.
+fn ensure_base_unmoved(repo: &Repository, target_branch: &str, base: &str) -> anyhow::Result<()> {
+    fetch_origin_branch(repo, target_branch)?;
+    let current = rev_parse(repo, &format!("origin/{target_branch}"))?;
     if current != base {
         return Err(anyhow!(
-            "origin/{} moved from {base} to {current} since the gates ran on it; the commits \
-would land on a base no gate saw. Re-run `wt merge --rebase-landing`",
-            req.target_branch
+            "origin/{target_branch} moved from {base} to {current} since the gates ran on it; \
+the commits would land on a base no gate saw. Re-run `wt merge --rebase-landing`"
         ));
     }
     Ok(())
@@ -448,7 +476,7 @@ fn abandon(repo: &Repository, req: &RebaseRequest<'_>, cause: anyhow::Error) -> 
             "Closed by `wt merge --rebase-landing`: the landing was abandoned before merging.",
         ],
     );
-    let deleted = delete_remote_branch(repo, req.branch);
+    let deleted = delete_remote_branch_if_at(repo, req.branch, req.head);
     let mut outcome = match (&closed, &deleted) {
         (Ok(_), Ok(())) => format!(
             "Nothing was merged: PR #{} was closed and the remote branch deleted.",
@@ -471,6 +499,27 @@ branch: {}).",
         req.branch
     ));
     cause.context(outcome)
+}
+
+/// Delete the remote branch only while it still points at `head`, so a commit
+/// someone pushed to it meanwhile is never lost. A lease failure keeps the branch.
+fn delete_remote_branch_if_at(repo: &Repository, branch: &str, head: &str) -> anyhow::Result<()> {
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{head}");
+    match repo.run_command(&["push", &lease, "origin", &format!(":refs/heads/{branch}")]) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let gone = repo
+                .run_command(&["ls-remote", "--heads", "origin", branch])
+                .is_ok_and(|out| out.trim().is_empty());
+            if gone {
+                return Ok(());
+            }
+            Err(anyhow!(
+                "the remote branch was kept: it no longer points at {head} or could not be \
+deleted ({e:#})"
+            ))
+        }
+    }
 }
 
 /// After a verified landing: delete the remote branch and advance the target.
@@ -525,11 +574,18 @@ fn retry_delays() -> [Duration; 2] {
     }
 }
 
-fn put_with_retry(repo: &Repository, req: &RebaseRequest<'_>) -> anyhow::Result<String> {
+fn put_with_retry(
+    repo: &Repository,
+    req: &RebaseRequest<'_>,
+    base: &str,
+) -> anyhow::Result<String> {
     let args = rebase_merge_api_args(req.pr_number, req.head);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let delays = retry_delays();
     for attempt in 0..PUT_TRIES {
+        // An earlier attempt may have landed (the answer was lost); the caller
+        // then reads the PR's merged state before abandoning anything.
+        ensure_base_unmoved(repo, req.target_branch, base)?;
         match gh(repo, &arg_refs) {
             Ok(out) => {
                 let tip = out.trim();

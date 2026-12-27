@@ -64,14 +64,14 @@ auto_open_pr_if_missing = false
 
 /// A repo with a bare origin, a pushed `feature` worktree (commit A) and a mock
 /// `gh` whose PR list returns PR 17.
-struct Scenario {
-    repo: TestRepo,
-    wt: PathBuf,
-    call_log: PathBuf,
+pub(super) struct Scenario {
+    pub(super) repo: TestRepo,
+    pub(super) wt: PathBuf,
+    pub(super) call_log: PathBuf,
 }
 
 /// Responses of the mock `gh` that tests vary.
-struct MockGh {
+pub(super) struct MockGh {
     /// Open PR number returned by `gh pr list`; `None` means no PR is open.
     pr: Option<u32>,
     /// `gh auth status`.
@@ -110,14 +110,14 @@ fn scenario(mut repo: TestRepo) -> Scenario {
 
 impl Scenario {
     /// Write the mock `gh`: PR 17 is open; the merge PUT answers `put`.
-    fn mock_gh(&self, put: MockResponse) {
+    pub(super) fn mock_gh(&self, put: MockResponse) {
         self.mock_gh_with(MockGh {
             put,
             ..MockGh::default()
         });
     }
 
-    fn mock_gh_with(&self, gh: MockGh) {
+    pub(super) fn mock_gh_with(&self, gh: MockGh) {
         // A dangling mock symlink makes PATH lookup fall through to the REAL gh.
         assert!(
             workspace_bin("mock-stub").exists(),
@@ -152,7 +152,7 @@ fall through to the real gh)"
     /// The mock itself runs unchanged (same config, same call log); only the
     /// `gh api -X PUT` case gets the extra step. The squash commit is pushed from
     /// the scratch object store, so origin is the only place it lands.
-    fn install_squash_publisher(&self) {
+    pub(super) fn install_squash_publisher(&self) {
         let bin = self.repo.mock_bin_path().expect("mock bin dir");
         let wrapper = bin.join("gh");
         let stub = std::fs::read_link(&wrapper).expect("mock gh is a symlink to mock-stub");
@@ -193,7 +193,7 @@ exit "$rc"
     /// A bare repo whose object store borrows the local repo's objects. Squash
     /// commits are created here so the local repo does not have them until wt
     /// fetches them from origin.
-    fn squash_scratch(&self) -> PathBuf {
+    pub(super) fn squash_scratch(&self) -> PathBuf {
         let scratch = self.repo.home_path().join("squash-scratch");
         if !scratch.exists() {
             self.repo
@@ -208,11 +208,11 @@ exit "$rc"
         scratch
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         self.repo.git_output(args)
     }
 
-    fn git_in_wt(&self, args: &[&str]) -> String {
+    pub(super) fn git_in_wt(&self, args: &[&str]) -> String {
         let mut full = vec!["-C", self.wt.to_str().unwrap()];
         full.extend_from_slice(args);
         self.repo.git_output(&full)
@@ -223,12 +223,12 @@ exit "$rc"
     /// the mock merge PUT publishes it to origin: publishing it earlier would look
     /// like a target that moved, and keeping it in the local repo would let
     /// verification pass without wt ever fetching it.
-    fn seed_squash_commit(&self, tree: &str) -> String {
+    pub(super) fn seed_squash_commit(&self, tree: &str) -> String {
         let main = self.git(&["rev-parse", "main"]);
         self.commit_squash(tree, &main)
     }
 
-    fn commit_squash(&self, tree: &str, parent: &str) -> String {
+    pub(super) fn commit_squash(&self, tree: &str, parent: &str) -> String {
         let scratch = self.squash_scratch();
         self.git(&[
             "--git-dir",
@@ -243,7 +243,7 @@ exit "$rc"
     }
 
     /// Origin's `main` tip.
-    fn origin_main(&self) -> String {
+    pub(super) fn origin_main(&self) -> String {
         self.git(&["ls-remote", "origin", "refs/heads/main"])
             .split_whitespace()
             .next()
@@ -252,16 +252,16 @@ exit "$rc"
     }
 
     /// `wt merge` keeping the worktree (`--no-remove`).
-    fn merge(&self) -> Output {
+    pub(super) fn merge(&self) -> Output {
         self.run_merge(&["--no-remove"])
     }
 
     /// `wt merge` that removes the worktree after a successful merge.
-    fn merge_removing(&self) -> Output {
+    pub(super) fn merge_removing(&self) -> Output {
         self.run_merge(&[])
     }
 
-    fn run_merge(&self, extra: &[&str]) -> Output {
+    pub(super) fn run_merge(&self, extra: &[&str]) -> Output {
         self.repo
             .wt_command()
             .args(["merge", "main", "--yes", "--no-hooks"])
@@ -275,7 +275,7 @@ exit "$rc"
 
     /// Every raw line of the shared log: mock `gh` argv as JSON arrays and
     /// `GIT_TRACE` lines, in the order they were appended.
-    fn log_lines(&self) -> Vec<String> {
+    pub(super) fn log_lines(&self) -> Vec<String> {
         std::fs::read_to_string(&self.call_log)
             .unwrap_or_default()
             .lines()
@@ -284,7 +284,7 @@ exit "$rc"
     }
 
     /// Every recorded `gh` call as its argv.
-    fn calls(&self) -> Vec<Vec<String>> {
+    pub(super) fn calls(&self) -> Vec<Vec<String>> {
         self.log_lines()
             .iter()
             .filter(|l| l.starts_with('['))
@@ -292,24 +292,24 @@ exit "$rc"
             .collect()
     }
 
-    fn put_call(&self) -> Option<Vec<String>> {
+    pub(super) fn put_call(&self) -> Option<Vec<String>> {
         self.calls()
             .into_iter()
             .find(|c| c.contains(&"PUT".to_string()))
     }
 
-    fn has_delete(&self) -> bool {
+    pub(super) fn has_delete(&self) -> bool {
         self.calls()
             .iter()
             .any(|c| c.contains(&"DELETE".to_string()))
     }
 }
 
-fn stderr(out: &Output) -> String {
+pub(super) fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn sha_arg(call: &[String]) -> Option<&str> {
+pub(super) fn sha_arg(call: &[String]) -> Option<&str> {
     call.iter().find_map(|a| a.strip_prefix("sha="))
 }
 
@@ -687,13 +687,13 @@ fn github_scenario(mut repo: TestRepo, config: &str, push_feature: bool) -> Scen
 }
 
 /// A user config with one pre-merge gate and no `push_to_origin`.
-fn gated_config(gate: &str) -> String {
+pub(super) fn gated_config(gate: &str) -> String {
     format!("[pre-merge]\ncheck = \"{gate}\"\n")
 }
 
 impl Scenario {
     /// `wt merge` with hooks enabled (the gates run).
-    fn merge_gated(&self, extra: &[&str]) -> Output {
+    pub(super) fn merge_gated(&self, extra: &[&str]) -> Output {
         self.repo
             .wt_command()
             .args(["merge", "main", "--yes", "--no-remove"])
@@ -705,26 +705,26 @@ impl Scenario {
     }
 
     /// The squash commit GitHub would make from `head` onto `parent`.
-    fn squash_onto(&self, parent: &str, head: &str) -> String {
+    pub(super) fn squash_onto(&self, parent: &str, head: &str) -> String {
         let merged = self.git(&["merge-tree", "--write-tree", parent, head]);
         let tree = merged.lines().next().expect("merge-tree tree").trim();
         self.commit_squash(tree, parent)
     }
 
     /// Argv of the first recorded `gh` call whose argv contains `word`.
-    fn call_with(&self, word: &str) -> Option<Vec<String>> {
+    pub(super) fn call_with(&self, word: &str) -> Option<Vec<String>> {
         self.calls()
             .into_iter()
             .find(|c| c.iter().any(|a| a == word))
     }
 
-    fn position_of(&self, word: &str) -> Option<usize> {
+    pub(super) fn position_of(&self, word: &str) -> Option<usize> {
         self.calls()
             .iter()
             .position(|c| c.iter().any(|a| a == word))
     }
 
-    fn origin_has(&self, branch: &str) -> bool {
+    pub(super) fn origin_has(&self, branch: &str) -> bool {
         !self
             .git(&["ls-remote", "--heads", "origin", branch])
             .is_empty()
@@ -1158,7 +1158,12 @@ impl Scenario {
     /// A scratch clone of origin with one new commit on top of `branch`, and the
     /// commit's objects fetched into the local repo (into FETCH_HEAD only, so no
     /// tracking ref moves). Returns the clone and the commit sha.
-    fn prepared_commit(&self, name: &str, branch: &str, file: &str) -> (PathBuf, String) {
+    pub(super) fn prepared_commit(
+        &self,
+        name: &str,
+        branch: &str,
+        file: &str,
+    ) -> (PathBuf, String) {
         let clone = self.repo.home_path().join(format!("prepared-{name}"));
         let origin = self.repo.remote_path().expect("bare origin");
         self.repo.run_git(&[
@@ -1187,7 +1192,7 @@ impl Scenario {
     /// A gate that, on its first run only, pushes the clone's HEAD to origin's
     /// `branch`: another session landing work while wt's gates run. Returns the
     /// gate command and the file counting its runs.
-    fn pusher_gate(&self, clone: &Path, branch: &str) -> (String, PathBuf) {
+    pub(super) fn pusher_gate(&self, clone: &Path, branch: &str) -> (String, PathBuf) {
         let counter = self.repo.home_path().join("gate-runs");
         let script = self.repo.home_path().join("push-once.sh");
         std::fs::write(
@@ -1210,7 +1215,7 @@ if [ "$n" -eq 1 ]; then git -C "$1" push -q origin "HEAD:refs/heads/$3"; fi
     }
 
     /// Every recorded `gh` call that posts a commit status.
-    fn status_posts(&self) -> Vec<Vec<String>> {
+    pub(super) fn status_posts(&self) -> Vec<Vec<String>> {
         self.calls()
             .into_iter()
             .filter(|c| c.contains(&"POST".to_string()))
@@ -1220,7 +1225,7 @@ if [ "$n" -eq 1 ]; then git -C "$1" push -q origin "HEAD:refs/heads/$3"; fi
     /// A `wt merge` that stopped because origin's `feature` holds `foreign`, a
     /// commit local HEAD lacks: the error names it and says to pull, and nothing
     /// was posted, merged, deleted or restacked.
-    fn assert_stopped_on_foreign(&self, out: &Output, foreign: &str, subject: &str) {
+    pub(super) fn assert_stopped_on_foreign(&self, out: &Output, foreign: &str, subject: &str) {
         let err = stderr(out);
         assert!(!out.status.success(), "must stop; stderr: {err}");
         assert!(err.contains(&foreign[..7]), "names the short sha: {err}");
@@ -1243,7 +1248,7 @@ if [ "$n" -eq 1 ]; then git -C "$1" push -q origin "HEAD:refs/heads/$3"; fi
         assert!(!self.has_delete(), "no DELETE: {:?}", self.calls());
     }
 
-    fn origin_branch(&self, branch: &str) -> String {
+    pub(super) fn origin_branch(&self, branch: &str) -> String {
         self.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")])
             .split_whitespace()
             .next()
@@ -1707,7 +1712,7 @@ fn single_commit_with_a_wrapped_subject_paragraph_uses_git_subject_and_body(repo
 // ---- Selective re-gating (BRW-0UJM6D) ----
 
 /// A change a prepared target commit makes.
-enum Change {
+pub(super) enum Change {
     Write(&'static str, &'static str),
     Rename(&'static str, &'static str),
 }
@@ -1787,7 +1792,7 @@ fn regate_scenario(mut repo: TestRepo, user_config: &str, project_toml: &str) ->
 }
 
 /// The tail of `github_scenario`, for a repo whose remote is already set up.
-fn github_scenario_on(mut repo: TestRepo, config: &str) -> Scenario {
+pub(super) fn github_scenario_on(mut repo: TestRepo, config: &str) -> Scenario {
     repo.write_test_config(config);
     let wt = repo.add_worktree_with_commit("feature", "f.txt", "v1", "commit A");
     let bare = repo.remote_path().expect("bare origin").to_path_buf();
@@ -1806,7 +1811,7 @@ impl Scenario {
     /// Prepare one target commit per entry of `moves` on a scratch clone (each on
     /// top of the previous), make them reachable locally, and tell the mover gate
     /// to push the `n`-th one on its `n`-th run. Returns the last commit.
-    fn prepare_moves(&self, moves: &[&[Change]]) -> String {
+    pub(super) fn prepare_moves(&self, moves: &[&[Change]]) -> String {
         let scratch = self.repo.home_path().join("prepared");
         let origin = self.repo.remote_path().unwrap().to_path_buf();
         self.repo.run_git(&[
@@ -1855,25 +1860,25 @@ impl Scenario {
     }
 
     /// Mock the merge PUT with the squash of the feature onto `moved`.
-    fn mock_squash_onto(&self, moved: &str) {
+    pub(super) fn mock_squash_onto(&self, moved: &str) {
         let feature = self.git_in_wt(&["rev-parse", "HEAD"]);
         let squash = self.squash_onto(moved, &feature);
         self.mock_gh(MockResponse::output(&squash));
     }
 
     /// Commit `project_toml` as the feature branch's `.config/wt.toml`.
-    fn commit_branch_config(&self, project_toml: &str) {
+    pub(super) fn commit_branch_config(&self, project_toml: &str) {
         std::fs::write(self.wt.join(".config/wt.toml"), project_toml).unwrap();
         self.git_in_wt(&["add", ".config/wt.toml"]);
         self.git_in_wt(&["commit", "-q", "-m", "edit project config"]);
     }
 
-    fn runs(&self, gate: &str) -> usize {
+    pub(super) fn runs(&self, gate: &str) -> usize {
         gate_count(self.repo.home_path(), gate)
     }
 
     /// The merge landed the gated head: PUT and status are on the final HEAD.
-    fn assert_landed(&self, out: &Output) {
+    pub(super) fn assert_landed(&self, out: &Output) {
         assert!(out.status.success(), "stderr: {}", stderr(out));
         let head = self.git_in_wt(&["rev-parse", "HEAD"]);
         let put = self.put_call().expect("PUT recorded");
@@ -1886,7 +1891,7 @@ impl Scenario {
     }
 
     /// The merge stopped before any gate ran and pushed nothing.
-    fn assert_stopped_before_gates(&self, out: &Output, fragments: &[&str]) {
+    pub(super) fn assert_stopped_before_gates(&self, out: &Output, fragments: &[&str]) {
         assert!(!out.status.success(), "must fail; stderr: {}", stderr(out));
         let err = stderr(out);
         for fragment in fragments {
