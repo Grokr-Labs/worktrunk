@@ -25,6 +25,7 @@ info:
     WORKTRUNK_TEST_CLAUDE_INSTALLED: "0"
     WORKTRUNK_TEST_DELAYED_STREAM_MS: "-1"
     WORKTRUNK_TEST_EPOCH: "1735776000"
+    WORKTRUNK_TEST_NORMAL_PRIORITY: "1"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
@@ -384,6 +385,15 @@ wt reads [2m[pre-merge-paths][0m from the merge target's committed [2m.config
 
 A gate with no entry, an unnamed gate, a user-config gate, and a gate whose name is shared by more than one project gate always re-run. Every gate re-runs when the incoming commits change [2m.config/wt.toml[0m. The first run of every [2mwt merge[0m runs every gate. An empty list, an invalid glob, an absolute path, a [2m..[0m component or a leading [36m![0m or [2m:[0m in the target's table, or a target config that does not parse, stops [2mwt merge[0m before the gates run (or, if the target changes mid-merge, before anything is 
 pushed). An entry naming no gate draws a warning and is ignored.
+
+[1m[32mRebase landing[0m
+
+[2mwt merge --rebase-landing[0m lands the branch's commits one-for-one through GitHub's rebase merge instead of squashing them. The project opts in on the merge target:
+
+[107m [0m [2m[36m[merge][0m
+[107m [0m [2mrebase-landing = [0m[2m[33mtrue[0m
+
+wt reads the key from the target's committed [2m.config/wt.toml[0m ([2morigin/<target>[0m), never from the branch, so a branch cannot switch it on for itself. The repository must also allow rebase merging on GitHub.
 
 [1m[32mDev server URL[0m
 

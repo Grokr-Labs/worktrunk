@@ -6,6 +6,7 @@ info:
     - merge
     - "--help"
   env:
+    CLAUDE_AGENT_ID: ""
     CLICOLOR_FORCE: "1"
     COLUMNS: "500"
     GIT_EDITOR: ""
@@ -17,15 +18,19 @@ info:
     SHELL: ""
     TERM: alacritty
     WORKTRUNK_APPROVALS_PATH: /nonexistent/test/approvals.toml
+    WORKTRUNK_BIN: ""
     WORKTRUNK_CONFIG_PATH: /nonexistent/test/config.toml
     WORKTRUNK_SYSTEM_CONFIG_PATH: /etc/xdg/worktrunk/config.toml
+    WORKTRUNK_TEST_ASSUME_TTY: "1"
     WORKTRUNK_TEST_CLAUDE_INSTALLED: "0"
     WORKTRUNK_TEST_DELAYED_STREAM_MS: "-1"
     WORKTRUNK_TEST_EPOCH: "1735776000"
+    WORKTRUNK_TEST_NORMAL_PRIORITY: "1"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
     WORKTRUNK_TEST_SKIP_URL_HEALTH_CHECK: "1"
+    WT_HOOK_CONTEXT: ""
 ---
 success: true
 exit_code: 0
@@ -48,6 +53,16 @@ Usage: [1m[36mwt merge[0m [36m[OPTIONS][0m [36m[TARGET][0m
 
       [1m[36m--no-commit[0m
           Skip commit and squash
+
+      [1m[36m--rebase-landing[0m
+          Land each commit on the target one-for-one[0m
+          
+          Uses GitHub's rebase merge instead of a squash. Requires [1m[merge] rebase-landing = true[0m in the target branch's [1m.config/wt.toml[0m, a branch not yet on origin, and a clean tree; refuses without gated hooks. Every commit must be a non-empty, non-merge commit.[0m
+
+      [1m[36m--expect-commits[0m[36m [0m[36m<N>[0m
+          Refuse unless the branch holds exactly N commits ahead of the target[0m
+          
+          Checked after the pre-merge gates, so a gate that rewrites history cannot change what lands.[0m
 
       [1m[36m--no-rebase[0m
           Skip rebase (fail if not already rebased)

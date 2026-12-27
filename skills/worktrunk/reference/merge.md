@@ -95,6 +95,19 @@ Options:
       --no-commit
           Skip commit and squash
 
+      --rebase-landing
+          Land each commit on the target one-for-one
+
+          Uses GitHub's rebase merge instead of a squash. Requires [merge] rebase-landing = true in
+          the target branch's .config/wt.toml, a branch not yet on origin, and a clean tree; refuses
+          without gated hooks. Every commit must be a non-empty, non-merge commit.
+
+      --expect-commits <N>
+          Refuse unless the branch holds exactly N commits ahead of the target
+
+          Checked after the pre-merge gates, so a gate that rewrites history cannot change what
+          lands.
+
       --no-rebase
           Skip rebase (fail if not already rebased)
 

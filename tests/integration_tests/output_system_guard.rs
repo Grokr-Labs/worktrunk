@@ -52,6 +52,8 @@ const STDOUT_ALLOWED_PATHS: &[&str] = &[
     "for_each.rs",
     // JSON output for wt merge --format=json
     "merge.rs",
+    // JSON landed event for wt merge --rebase-landing --format=json (BRW-3Y0E8L)
+    "worktree/rebase_landing.rs",
     // JSON output for wt clean --format=json (BRW-HFCTL0)
     "clean.rs",
     // Hook listing output for wt hook show (paged)

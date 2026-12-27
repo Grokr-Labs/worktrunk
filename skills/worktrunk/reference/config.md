@@ -382,6 +382,17 @@ wt reads `[pre-merge-paths]` from the merge target's committed `.config/wt.toml`
 
 A gate with no entry, an unnamed gate, a user-config gate, and a gate whose name is shared by more than one project gate always re-run. Every gate re-runs when the incoming commits change `.config/wt.toml`. The first run of every `wt merge` runs every gate. An empty list, an invalid glob, an absolute path, a `..` component or a leading `!` or `:` in the target's table, or a target config that does not parse, stops `wt merge` before the gates run (or, if the target changes mid-merge, before anything is pushed). An entry naming no gate draws a warning and is ignored.
 
+## Rebase landing
+
+`wt merge --rebase-landing` lands the branch's commits one-for-one through GitHub's rebase merge instead of squashing them. The project opts in on the merge target:
+
+```toml
+[merge]
+rebase-landing = true
+```
+
+wt reads the key from the target's committed `.config/wt.toml` (`origin/<target>`), never from the branch, so a branch cannot switch it on for itself. The repository must also allow rebase merging on GitHub.
+
 ## Dev server URL
 
 URL column in `wt list` (dimmed when port not listening):

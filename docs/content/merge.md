@@ -105,6 +105,19 @@ Usage: <b><span class=c>wt merge</span></b> <span class=c>[OPTIONS]</span> <span
       <b><span class=c>--no-commit</span></b>
           Skip commit and squash
 
+      <b><span class=c>--rebase-landing</span></b>
+          Land each commit on the target one-for-one
+
+          Uses GitHub&#39;s rebase merge instead of a squash. Requires <b>[merge] rebase-landing = true</b> in
+          the target branch&#39;s <b>.config/wt.toml</b>, a branch not yet on origin, and a clean tree; refuses
+          without gated hooks. Every commit must be a non-empty, non-merge commit.
+
+      <b><span class=c>--expect-commits</span></b><span class=c> &lt;N&gt;</span>
+          Refuse unless the branch holds exactly N commits ahead of the target
+
+          Checked after the pre-merge gates, so a gate that rewrites history cannot change what
+          lands.
+
       <b><span class=c>--no-rebase</span></b>
           Skip rebase (fail if not already rebased)
 
