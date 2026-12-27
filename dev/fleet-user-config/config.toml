@@ -47,3 +47,8 @@ auto_open_pr_if_missing = true
 [projects."github.com/JonathanWorks/kisscut".merge]
 push_to_origin = true
 auto_open_pr_if_missing = true
+
+# Treguna TV: private Plezy fork (Apple TV and iPhone client, brw-dt1vra) — same reconciliation path.
+[projects."github.com/JonathanWorks/TregunaTV".merge]
+push_to_origin = true
+auto_open_pr_if_missing = true
