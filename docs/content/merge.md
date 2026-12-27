@@ -112,6 +112,11 @@ Usage: <b><span class=c>wt merge</span></b> <span class=c>[OPTIONS]</span> <span
           the target branch&#39;s <b>.config/wt.toml</b>, a branch not yet on origin, and a clean tree; refuses
           without gated hooks. Every commit must be a non-empty, non-merge commit.
 
+          Exit codes: 3 when the PR landed but the landed commits did not verify (a hold marker is
+          written under the git directory and blocks further landings until removed); 4 when it
+          landed and verified but a later step failed; 5 when wt could not tell whether it landed. A
+          failing gate or hook exits 1, never 3, 4 or 5.
+
       <b><span class=c>--expect-commits</span></b><span class=c> &lt;N&gt;</span>
           Refuse unless the branch holds exactly N commits ahead of the target
 
@@ -151,7 +156,10 @@ Usage: <b><span class=c>wt merge</span></b> <span class=c>[OPTIONS]</span> <span
       <b><span class=c>--format</span></b><span class=c> &lt;FORMAT&gt;</span>
           Output format
 
-          JSON prints structured result to stdout after merge completes.
+          JSON prints structured result to stdout after merge completes: one document. With
+<b>          --rebase-landing</b> it adds <b>landing</b>, <b>pr</b>, <b>base</b>, <b>tip</b> and <b>landed</b> (gated commit to landed
+          commit). When the run exits 3, 4 or 5 the document is still printed, with <b>verified</b> or
+<b>          error</b> set.
 
           Possible values:
           - <b><span class=c>text</span></b>: Human-readable text output

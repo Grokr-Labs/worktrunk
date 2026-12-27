@@ -27,25 +27,30 @@ use worktrunk::styling::{eprintln, error_message, info_message, warning_message}
 use super::super::merge_regate::PROJECT_CONFIG_PATH;
 use super::remote_reconcile::{
     GatedHead, GhError, StopPoint, advance_target_branch, classify_ruleset_refusal,
-    delete_remote_branch, ensure_no_foreign_commits_at, ensure_tree_is_gated, fetch_origin_branch,
-    gh, gh_http_status, is_hex_sha, origin_has_branch, post_premerge_status, pr_merge_api_path,
-    rev_parse,
+    ensure_no_foreign_commits_at, ensure_tree_is_gated, fetch_origin_branch, gh, gh_http_status,
+    is_hex_sha, origin_has_branch, post_premerge_status, pr_merge_api_path, rev_parse,
 };
 
 /// Marker line in the PR body of a rebase-landing PR. A run without
 /// `--rebase-landing` refuses to squash a PR that carries it.
 pub const LANDING_MARKER: &str = "wt-landing: rebase";
 
-/// File under the repository's git directory written when a landing reached the
-/// target but did not verify. Whoever runs the train must see it before landing
-/// anything else.
+/// File under the repository's git directory. Written (pending) right before the
+/// merge request and removed once the landing verifies; left in place, rewritten
+/// as a hold, when a landing reached the target but did not verify or its outcome
+/// is unknown. Whoever runs the train must see it before landing anything else.
 pub const HOLD_MARKER_FILE: &str = "wt-rebase-landing-hold";
 
 /// Exit code: the PR landed, but the landed commits did not verify.
 pub const EXIT_VERIFY_FAILED: i32 = 3;
 
-/// Exit code: the PR landed and verified, but a cleanup step then failed.
+/// Exit code: the PR landed and verified, but a step after the landing then failed
+/// (cleanup, worktree removal, hooks). Every error after a landing maps here.
 pub const EXIT_LANDED_THEN_FAILED: i32 = 4;
+
+/// Exit code: wt could not tell whether the PR landed (the merge request failed
+/// and the PR's state could not be read). Nothing was closed or deleted.
+pub const EXIT_LANDING_UNKNOWN: i32 = 5;
 
 /// Environment variable that replaces both retry delays (milliseconds); for tests.
 const RETRY_DELAY_ENV: &str = "WORKTRUNK_TEST_LANDING_RETRY_DELAY_MS";
@@ -128,7 +133,7 @@ origin is not on github.com, or the branch is the target)",
         return Err(refuse_ungated());
     }
     if repo.current_worktree().is_dirty()? {
-        return Err(refusal(
+        return Err(refuse_dirty(
             "the worktree has uncommitted changes, and wt would commit them with no review; \
 commit or stash them first",
         ));
@@ -182,6 +187,12 @@ until it is understood, then remove that file yourself",
             path.display()
         ))),
     }
+}
+
+/// Refusal for a worktree with uncommitted changes: before the gates, or left by
+/// one. Only a commit is gated, never the working copy.
+pub fn refuse_dirty(why: &str) -> anyhow::Error {
+    refusal(why)
 }
 
 /// Refusal for a run whose gates are off or were declined.
@@ -252,11 +263,19 @@ fn repo_allows_rebase_merge(repo: &Repository) -> anyhow::Result<bool> {
     Ok(out.trim() == "true")
 }
 
-/// Commits the branch holds on top of `origin/<target>`, refusing a shape a
-/// rebase landing cannot represent: no commits, a merge commit or an empty
-/// commit (GitHub drops it, so the landed count would be short).
-pub fn check_shape(repo: &Repository, target: &str) -> anyhow::Result<u32> {
-    let range = format!("origin/{target}..HEAD");
+/// Fetch `origin/<target>` and resolve it to a sha, once. The ancestry check, the
+/// shape check and the recorded base all use this one sha.
+pub fn fetch_target_sha(repo: &Repository, target: &str) -> anyhow::Result<String> {
+    fetch_origin_branch(repo, target)
+        .with_context(|| format!("failed to fetch origin/{target} before publishing"))?;
+    rev_parse(repo, &format!("refs/remotes/origin/{target}"))
+}
+
+/// Commits the branch holds on top of `base` (the resolved `origin/<target>`),
+/// refusing a shape a rebase landing cannot represent: no commits, a merge commit
+/// or an empty commit (GitHub drops it, so the landed count would be short).
+pub fn check_shape(repo: &Repository, base: &str, target: &str) -> anyhow::Result<u32> {
+    let range = format!("{base}..HEAD");
     let all = repo.run_command(&["rev-list", "--reverse", &range])?;
     let shas: Vec<&str> = all.lines().filter(|l| !l.is_empty()).collect();
     if shas.is_empty() {
@@ -308,7 +327,7 @@ pub fn ensure_pr_not_marked(repo: &Repository, branch: &str) -> anyhow::Result<(
             ".[0].body",
         ],
     )?;
-    if body.contains(LANDING_MARKER) {
+    if body.lines().any(|l| l.trim() == LANDING_MARKER) {
         return Err(anyhow!(
             "the open PR for '{branch}' was opened for a rebase landing (`{LANDING_MARKER}`); \
 squash-merging it would collapse its commits. Re-run with `--rebase-landing` or close the PR. \
@@ -359,30 +378,16 @@ pub(super) fn land(repo: &Repository, req: &RebaseRequest<'_>) -> anyhow::Result
     if let Err(e) = before_put(repo, req, base) {
         return Err(abandon(repo, req, e));
     }
+    // Atomic create: a marker that appeared since the preflight (another landing
+    // on hold, or one in flight) stops this run, and a marker that cannot be
+    // written stops it too. Nothing lands without a record that it may have.
+    if let Err(e) = write_pending_marker(repo, req) {
+        return Err(abandon(repo, req, e));
+    }
 
     let tip = match put_with_retry(repo, req, base) {
         Ok(tip) => tip,
-        Err(put_error) => match merged_tip(repo, req.pr_number) {
-            Ok(Some(tip)) => {
-                eprintln!(
-                    "{}",
-                    warning_message(format!(
-                        "The merge request failed ({put_error:#}) but PR #{} is merged; \
-continuing from {tip}",
-                        req.pr_number
-                    ))
-                );
-                tip
-            }
-            Ok(None) => return Err(abandon(repo, req, put_error)),
-            Err(state_error) => {
-                return Err(put_error.context(format!(
-                    "could not read PR #{} afterwards ({state_error:#}); wt did not close it or \
-delete the branch. Check the PR on GitHub",
-                    req.pr_number
-                )));
-            }
-        },
+        Err(put_error) => settle_failed_put(repo, req, base, put_error)?,
     };
 
     let verification = fetch_origin_branch(repo, req.target_branch)
@@ -392,7 +397,13 @@ delete the branch. Check the PR on GitHub",
                 req.target_branch
             )
         })
-        .map(|()| verify_landing(repo, base, &tip, req.head, req.landing.commits))
+        .map(|()| {
+            verify_landing(repo, base, &tip, req.head, req.landing.commits).on_target(
+                repo,
+                req.target_branch,
+                &tip,
+            )
+        })
         .unwrap_or_else(Verification::unverifiable);
 
     let report = LandingReport {
@@ -405,12 +416,6 @@ delete the branch. Check the PR on GitHub",
     if !verification.passed() {
         return Err(hold(repo, req, &report, &verification));
     }
-    if req.landing.emit_json {
-        println!(
-            "{}",
-            serde_json::json!({ "event": "landed", "landing": report })
-        );
-    }
     eprintln!(
         "{}",
         info_message(format!(
@@ -422,16 +427,139 @@ delete the branch. Check the PR on GitHub",
     );
 
     cleanup(repo, req).map_err(|e| {
+        let message = format!(
+            "PR #{} landed and verified on {}, but cleanup failed: {e:#}. The commits are on \
+{}; remove the remote branch and advance the local {} yourself.",
+            req.pr_number, req.target_branch, req.target_branch, req.target_branch
+        );
+        failure_document(req, Some(&report), true, &message);
         anyhow::Error::from(WorktrunkError::Landing {
             exit_code: EXIT_LANDED_THEN_FAILED,
-            message: format!(
-                "PR #{} landed and verified on {}, but cleanup failed: {e:#}. The commits are on \
-{}; remove the remote branch and advance the local {} yourself.",
-                req.pr_number, req.target_branch, req.target_branch, req.target_branch
-            ),
+            message,
         })
     })?;
     Ok(report)
+}
+
+/// The PUT failed. Decide, from GitHub's own state, whether the PR landed.
+///
+/// Merged: continue from its merge commit. Not merged on two reads a delay apart,
+/// and `origin/<target>` has not moved to matching commits: abandon. Anything
+/// that cannot be established: the outcome is unknown, so nothing is closed.
+fn settle_failed_put(
+    repo: &Repository,
+    req: &RebaseRequest<'_>,
+    base: &str,
+    put_error: anyhow::Error,
+) -> anyhow::Result<String> {
+    let continue_from = |tip: String| {
+        eprintln!(
+            "{}",
+            warning_message(format!(
+                "The merge request failed ({put_error:#}) but PR #{} is merged; continuing from \
+{tip}",
+                req.pr_number
+            ))
+        );
+        Ok(tip)
+    };
+    match merged_tip(repo, req.pr_number) {
+        Ok(Some(tip)) => return continue_from(tip),
+        Ok(None) => {}
+        Err(e) => return Err(unknown_outcome(repo, req, &put_error, &e)),
+    }
+    // A merge can still be settling when the first read says "not merged".
+    std::thread::sleep(retry_delays()[0]);
+    match merged_tip(repo, req.pr_number) {
+        Ok(Some(tip)) => return continue_from(tip),
+        Ok(None) => {}
+        Err(e) => return Err(unknown_outcome(repo, req, &put_error, &e)),
+    }
+    match target_already_holds_landing(repo, req, base) {
+        Ok(Some(tip)) => continue_from(tip),
+        Ok(None) => {
+            let _ = std::fs::remove_file(hold_marker_path(repo));
+            Err(abandon(repo, req, put_error))
+        }
+        Err(e) => Err(unknown_outcome(repo, req, &put_error, &e)),
+    }
+}
+
+/// The `origin/<target>` tip when it already holds this landing (matching
+/// commits on the recorded base), whatever the PR says.
+fn target_already_holds_landing(
+    repo: &Repository,
+    req: &RebaseRequest<'_>,
+    base: &str,
+) -> anyhow::Result<Option<String>> {
+    let tip = fetch_target_sha(repo, req.target_branch)?;
+    if tip == base {
+        return Ok(None);
+    }
+    let v = verify_landing(repo, base, &tip, req.head, req.landing.commits).on_target(
+        repo,
+        req.target_branch,
+        &tip,
+    );
+    Ok(v.passed().then_some(tip))
+}
+
+/// The PUT failed and GitHub's answer about the PR could not be read: neither
+/// merged nor unmerged is known. Writes the marker and exits with its own code.
+fn unknown_outcome(
+    repo: &Repository,
+    req: &RebaseRequest<'_>,
+    put_error: &anyhow::Error,
+    state_error: &anyhow::Error,
+) -> anyhow::Error {
+    let path = hold_marker_path(repo);
+    let details = format!(
+        "rebase landing UNKNOWN\npr: {}\nbranch: {}\ntarget: {}\ngated head: {}\n\
+the merge request failed ({put_error:#}) and the PR's state could not be read \
+({state_error:#}). The PR may have landed.\n",
+        req.pr_number, req.branch, req.target_branch, req.head
+    );
+    let marker_note = match std::fs::write(&path, &details) {
+        Ok(()) => format!("Hold marker written to {}.", path.display()),
+        Err(e) => format!("Could not write the hold marker {}: {e}.", path.display()),
+    };
+    let message = format!(
+        "UNKNOWN: the merge request for PR #{} failed ({put_error:#}) and its state could not be \
+read afterwards ({state_error:#}). The PR may have landed on {}. wt did not close it or delete \
+the branch. Check the PR on GitHub, and land nothing else until it is known. {marker_note}",
+        req.pr_number, req.target_branch
+    );
+    eprintln!("{}", error_message(&message));
+    failure_document(req, None, false, &message);
+    anyhow::Error::from(WorktrunkError::Landing {
+        exit_code: EXIT_LANDING_UNKNOWN,
+        message,
+    })
+}
+
+/// With `--format json`, the one JSON document for a landing that did not end
+/// well; the success document is printed by `wt merge` itself.
+fn failure_document(
+    req: &RebaseRequest<'_>,
+    report: Option<&LandingReport>,
+    verified: bool,
+    error: &str,
+) {
+    if !req.landing.emit_json {
+        return;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "landing": "rebase",
+            "pr": req.pr_number,
+            "base": report.map(|r| r.base.as_str()),
+            "tip": report.map(|r| r.tip.as_str()),
+            "landed": report.map(|r| r.landed.clone()).unwrap_or_default(),
+            "verified": verified,
+            "error": error,
+        })
+    );
 }
 
 /// Checks that must hold right before the PUT.
@@ -501,6 +629,63 @@ branch: {}).",
     cause.context(outcome)
 }
 
+/// A failure after the push but before a PR exists to land (looking one up or
+/// opening it failed): delete the remote branch if it is still the pushed head,
+/// keep the local branch, and say what is left where.
+pub(super) fn abandon_unopened(
+    repo: &Repository,
+    branch: &str,
+    head: &str,
+    cause: anyhow::Error,
+) -> anyhow::Error {
+    let outcome = match delete_remote_branch_if_at(repo, branch, head) {
+        Ok(()) => "Nothing was merged: the pushed remote branch was deleted.".to_string(),
+        Err(e) => format!(
+            "Nothing was merged, but the pushed remote branch '{branch}' is still on origin \
+({e:#}); delete it or open the PR yourself."
+        ),
+    };
+    cause.context(format!(
+        "{outcome} The local branch '{branch}' is the surviving copy."
+    ))
+}
+
+/// Map an error from a step after a landing to exit code 4, unless it already
+/// carries a landing code. The commits are on the target; only the tail failed.
+pub fn after_landing(err: anyhow::Error, pr: u32, target: &str) -> anyhow::Error {
+    if matches!(
+        err.downcast_ref::<WorktrunkError>(),
+        Some(WorktrunkError::Landing { .. })
+    ) {
+        return err;
+    }
+    anyhow::Error::from(WorktrunkError::Landing {
+        exit_code: EXIT_LANDED_THEN_FAILED,
+        message: format!(
+            "PR #{pr} landed and verified on {target}, but a later step failed: {err:#}. The \
+commits are on {target}; finish the remaining steps yourself."
+        ),
+    })
+}
+
+/// Keep exit codes 3, 4 and 5 for landing outcomes: a gate or hook that fails
+/// with one of those codes exits with 1 instead, message unchanged.
+pub fn reserve_landing_codes(err: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        err.downcast_ref::<WorktrunkError>(),
+        Some(WorktrunkError::Landing { .. })
+    ) {
+        return err;
+    }
+    match worktrunk::git::exit_code(&err) {
+        Some(EXIT_VERIFY_FAILED | EXIT_LANDED_THEN_FAILED | EXIT_LANDING_UNKNOWN) => {
+            // Context keeps the multi-line message in the error gutter.
+            anyhow!("{err:#}").context("A gate or hook failed")
+        }
+        _ => err,
+    }
+}
+
 /// Delete the remote branch only while it still points at `head`, so a commit
 /// someone pushed to it meanwhile is never lost. A lease failure keeps the branch.
 fn delete_remote_branch_if_at(repo: &Repository, branch: &str, head: &str) -> anyhow::Result<()> {
@@ -509,7 +694,12 @@ fn delete_remote_branch_if_at(repo: &Repository, branch: &str, head: &str) -> an
         Ok(_) => Ok(()),
         Err(e) => {
             let gone = repo
-                .run_command(&["ls-remote", "--heads", "origin", branch])
+                .run_command(&[
+                    "ls-remote",
+                    "--heads",
+                    "origin",
+                    &format!("refs/heads/{branch}"),
+                ])
                 .is_ok_and(|out| out.trim().is_empty());
             if gone {
                 return Ok(());
@@ -524,7 +714,11 @@ deleted ({e:#})"
 
 /// After a verified landing: delete the remote branch and advance the target.
 fn cleanup(repo: &Repository, req: &RebaseRequest<'_>) -> anyhow::Result<()> {
-    delete_remote_branch(repo, req.branch)?;
+    // The pending marker records "a landing may be unverified"; it is verified now.
+    let marker = hold_marker_path(repo);
+    std::fs::remove_file(&marker)
+        .with_context(|| format!("could not remove the pending marker {}", marker.display()))?;
+    delete_remote_branch_if_at(repo, req.branch, req.head)?;
     advance_target_branch(repo, req.target_branch)
 }
 
@@ -620,7 +814,7 @@ fn put_with_retry(
                     .downcast_ref::<GhError>()
                     .and_then(|g| classify_ruleset_refusal(&g.stderr, true))
                 {
-                    return Err(e.context(refusal));
+                    return Err(e.context(refusal.replace("squash-merge", "rebase-merge")));
                 }
                 return Err(e.context("rebase-merge PUT returned non-success"));
             }
@@ -669,6 +863,26 @@ pub(super) struct Verification {
 impl Verification {
     fn passed(&self) -> bool {
         self.base.is_ok() && self.content.is_ok()
+    }
+
+    /// Also require the landed tip to be part of `origin/<target>`.
+    fn on_target(mut self, repo: &Repository, target: &str, tip: &str) -> Self {
+        if self.base.is_ok() {
+            let ancestor = repo
+                .run_command_check(&[
+                    "merge-base",
+                    "--is-ancestor",
+                    tip,
+                    &format!("refs/remotes/origin/{target}"),
+                ])
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|yes| {
+                    yes.then_some(())
+                        .ok_or_else(|| format!("the landed tip {tip} is not on origin/{target}"))
+                });
+            self.base = ancestor;
+        }
+        self
     }
 
     fn unverifiable(e: anyhow::Error) -> Self {
@@ -845,6 +1059,32 @@ pub fn hold_marker_path(repo: &Repository) -> PathBuf {
     repo.git_common_dir().join(HOLD_MARKER_FILE)
 }
 
+/// Write the pending marker right before the merge request, atomically: it fails
+/// when any marker is already there. Removed when the landing verifies.
+fn write_pending_marker(repo: &Repository, req: &RebaseRequest<'_>) -> anyhow::Result<()> {
+    use std::io::Write;
+    let path = hold_marker_path(repo);
+    let text = format!(
+        "rebase landing PENDING\npr: {}\nbranch: {}\ntarget: {}\ngated head: {}\n\
+Written before the merge request and removed once the landing verifies. If it is still here, \
+that run ended during the landing: check PR #{} on GitHub before landing anything else.\n",
+        req.pr_number, req.branch, req.target_branch, req.head, req.pr_number
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            refusal(&format!(
+                "the hold marker {} could not be created ({e}); a marker is already there or \
+the directory is not writable, and nothing lands without one",
+                path.display()
+            ))
+        })?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("could not write the hold marker {}", path.display()))
+}
+
 /// Record a landing that did not verify, print it loudly and build the error.
 fn hold(
     repo: &Repository,
@@ -879,6 +1119,7 @@ remote branch or remove the worktree.",
         req.branch,
     );
     eprintln!("{}", error_message(&message));
+    failure_document(req, Some(report), false, &message);
     anyhow::Error::from(WorktrunkError::Landing {
         exit_code: EXIT_VERIFY_FAILED,
         message,
@@ -1076,7 +1317,10 @@ mod tests {
             "+refs/heads/main:refs/remotes/origin/main",
         ])
         .unwrap();
-        assert_eq!(check_shape(&repo, "main").unwrap(), 2);
+        assert_eq!(
+            check_shape(&repo, &rev_parse(&repo, "origin/main").unwrap(), "main").unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -1091,11 +1335,13 @@ mod tests {
             "+refs/heads/main:refs/remotes/origin/main",
         ])
         .unwrap();
-        let none = check_shape(&repo, "main").unwrap_err();
+        let none =
+            check_shape(&repo, &rev_parse(&repo, "origin/main").unwrap(), "main").unwrap_err();
         assert!(format!("{none}").contains("no commits"), "{none}");
 
         t.run_git_in(&wt, &["commit", "--allow-empty", "-m", "empty"]);
-        let empty = check_shape(&repo, "main").unwrap_err();
+        let empty =
+            check_shape(&repo, &rev_parse(&repo, "origin/main").unwrap(), "main").unwrap_err();
         assert!(format!("{empty}").contains("is empty"), "{empty}");
 
         t.run_git_in(&wt, &["reset", "-q", "--hard", "origin/main"]);
@@ -1104,7 +1350,8 @@ mod tests {
         t.commit_in_worktree(&wt, "s.txt", "s", "side");
         t.run_git_in(&wt, &["checkout", "-q", "feature"]);
         t.run_git_in(&wt, &["merge", "--no-ff", "-m", "merge side", "side"]);
-        let merge = check_shape(&repo, "main").unwrap_err();
+        let merge =
+            check_shape(&repo, &rev_parse(&repo, "origin/main").unwrap(), "main").unwrap_err();
         assert!(format!("{merge}").contains("merge commit"), "{merge}");
     }
 

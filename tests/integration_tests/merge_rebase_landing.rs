@@ -85,8 +85,10 @@ fn landing_scenario(mut repo: TestRepo, key: bool, user_config: &str) -> Scenari
     s
 }
 
+/// A gate that leaves a trace in the git directory, so a test can tell whether
+/// the gates ran at all.
 fn gated() -> String {
-    gated_config("true")
+    gated_config("touch \\\"$(git rev-parse --path-format=absolute --git-common-dir)/gate-ran\\\"")
 }
 
 impl Scenario {
@@ -164,6 +166,12 @@ publish() {{
   if [ "$LAND_MODE" = message-mismatch ]; then
     git_as commit -q --amend -m "a different message"
   fi
+  if [ "$LAND_MODE" = author-mismatch ]; then
+    git_as commit -q --amend --no-edit --author="Someone Else <else@example.com>"
+  fi
+  if [ "$LAND_MODE" = date-mismatch ]; then
+    git_as commit -q --amend --no-edit --date="2001-02-03T04:05:06+0000"
+  fi
   git push -q origin HEAD:refs/heads/main || return 1
   git rev-parse HEAD
 }}
@@ -174,6 +182,8 @@ case "$*" in
   n=$((n + 1))
   echo "$n" > "$counter"
   "$real" "$@" > /dev/null 2>&1
+  if [ -n "$LAND_MARKER" ] && [ -f "$LAND_MARKER" ]; then head -1 "$LAND_MARKER" > "$work/marker-seen"; fi
+  if [ -n "$LAND_DIRTY" ]; then echo x > "$LAND_DIRTY/dirty-after-landing.txt"; fi
   for a in "$@"; do case "$a" in sha=*) head="${{a#sha=}}" ;; esac; done
   failing=0
   if [ "$n" -le "${{LAND_FAILS:-0}}" ]; then failing=1; fi
@@ -230,11 +240,6 @@ case "$*" in
   esac
   ;;
 "api -X DELETE "*)
-  if [ -n "$LAND_DELETE_FAILS" ]; then
-    "$real" "$@" > /dev/null 2>&1
-    echo "gh: Server Error (HTTP 500)" >&2
-    exit 1
-  fi
   exec "$real" "$@"
   ;;
 *) exec "$real" "$@" ;;
@@ -290,6 +295,17 @@ esac
             .collect()
     }
 
+    /// A refusal that comes before any gate: nothing ran, nothing was pushed.
+    fn assert_refused_before_gates(&self, out: &Output, needle: &str) {
+        self.assert_nothing_happened(out, needle);
+        assert!(!self.gates_ran(), "the gates must not have run");
+    }
+
+    fn gates_ran(&self) -> bool {
+        let common = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        std::path::Path::new(&common).join("gate-ran").exists()
+    }
+
     fn assert_nothing_happened(&self, out: &Output, needle: &str) {
         assert!(
             !out.status.success(),
@@ -322,7 +338,7 @@ fn flag_without_the_project_key_refuses(repo: TestRepo) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "rebase-landing = true");
+    s.assert_refused_before_gates(&out, "rebase-landing = true");
     assert_eq!(
         s.git_in_wt(&["rev-parse", "HEAD"]),
         head,
@@ -342,7 +358,7 @@ fn key_on_the_branch_but_not_on_the_target_refuses(repo: TestRepo) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "rebase-landing = true");
+    s.assert_refused_before_gates(&out, "rebase-landing = true");
 }
 
 #[rstest]
@@ -355,7 +371,7 @@ fn not_publishing_refuses(repo: TestRepo) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "publishes through GitHub");
+    s.assert_refused_before_gates(&out, "publishes through GitHub");
 }
 
 #[rstest]
@@ -364,7 +380,7 @@ fn gates_off_refuses(repo: TestRepo) {
 
     let out = s.land(Land::default().args(&["--no-hooks"]));
 
-    s.assert_nothing_happened(&out, "pre-merge gates");
+    s.assert_refused_before_gates(&out, "pre-merge gates");
 }
 
 #[rstest]
@@ -375,7 +391,7 @@ fn dirty_tree_refuses_without_committing(repo: TestRepo) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "uncommitted changes");
+    s.assert_refused_before_gates(&out, "uncommitted changes");
     assert_eq!(s.git_in_wt(&["rev-parse", "HEAD"]), head, "no commit made");
 }
 
@@ -404,7 +420,7 @@ fn draft_or_no_auto_open_refuses(repo: TestRepo, #[case] merge: &str) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "opens a ready PR of its own");
+    s.assert_refused_before_gates(&out, "opens a ready PR of its own");
 }
 
 #[rstest]
@@ -418,7 +434,7 @@ fn allow_rebase_merge_off_or_missing_refuses(repo: TestRepo, #[case] reported: &
         ..Land::default()
     });
 
-    s.assert_nothing_happened(&out, "does not allow rebase merging");
+    s.assert_refused_before_gates(&out, "does not allow rebase merging");
 }
 
 #[rstest]
@@ -427,7 +443,7 @@ fn no_gate_running_refuses_before_the_push(repo: TestRepo) {
 
     let out = s.land(Land::default());
 
-    s.assert_nothing_happened(&out, "gate");
+    s.assert_nothing_happened(&out, "no pre-merge gate ran");
 }
 
 #[rstest]
@@ -610,19 +626,20 @@ fn rebase_landing_lands_every_commit_and_reports_the_map(repo: TestRepo) {
     );
 
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let first = stdout.lines().next().expect("a JSON line");
-    let event: serde_json::Value = serde_json::from_str(first).expect("event line is JSON");
-    assert_eq!(event["event"], "landed");
-    assert_eq!(event["landing"]["landing"], "rebase");
-    assert_eq!(event["landing"]["pr"], 18);
-    assert_eq!(event["landing"]["base"], base);
-    let landed = event["landing"]["landed"].as_array().expect("map");
+    // One JSON document, not an event stream.
+    let event: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is exactly one JSON document");
+    assert_eq!(event["landing"], "rebase");
+    assert_eq!(event["pr"], 18);
+    assert_eq!(event["base"], base);
+    assert_eq!(event["committed"], false);
+    let landed = event["landed"].as_array().expect("map");
     assert_eq!(landed.len(), 2);
     for (entry, gated_sha) in landed.iter().zip(&gated_commits) {
         assert_eq!(entry["gated"], gated_sha.as_str());
         assert_ne!(entry["landed"], serde_json::Value::Null);
     }
-    assert_eq!(event["landing"]["tip"], s.origin_main());
+    assert_eq!(event["tip"], s.origin_main());
     assert_eq!(
         landed[1]["landed"],
         s.origin_main(),
@@ -634,7 +651,10 @@ fn rebase_landing_lands_every_commit_and_reports_the_map(repo: TestRepo) {
         subjects.lines().collect::<Vec<_>>(),
         ["commit B", "commit A"]
     );
-    assert!(s.has_delete(), "remote branch deleted after verification");
+    assert!(
+        !s.origin_has("feature"),
+        "remote branch deleted after verification"
+    );
     assert!(!s.hold_marker().exists(), "no hold marker");
 }
 
@@ -700,7 +720,7 @@ fn a_foreign_commit_on_the_remote_branch_keeps_it_when_abandoning(repo: TestRepo
 }
 
 #[rstest]
-fn a_lease_failure_keeps_the_remote_branch_and_says_so(repo: TestRepo) {
+fn a_denied_remote_delete_keeps_the_remote_branch_and_says_so(repo: TestRepo) {
     let s = landing_scenario(repo, true, &gated());
     let origin = s.repo.remote_path().unwrap().to_path_buf();
     // A pre-receive hook cannot be used (wt never pushes to it twice), so make
@@ -853,11 +873,17 @@ fn an_unreadable_pr_state_closes_nothing(repo: TestRepo) {
             .env("LAND_STATE", "unreadable"),
     );
 
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(5), "stderr: {}", stderr(&out));
     let err = stderr(&out);
+    assert!(err.contains("UNKNOWN"), "{err}");
     assert!(err.contains("Check the PR on GitHub"), "{err}");
     assert!(!s.closed_pr(), "PR left alone: {:?}", s.calls());
     assert!(s.origin_has("feature"), "branch left alone");
+    let marker = std::fs::read_to_string(s.hold_marker()).expect("marker written");
+    assert!(
+        marker.contains("UNKNOWN") && marker.contains("pr: 18"),
+        "{marker}"
+    );
 }
 
 // ---- Verification ----
@@ -874,7 +900,8 @@ fn a_landing_on_a_different_base_exits_3_with_a_hold_marker(repo: TestRepo) {
     assert!(err.contains("surviving copy"), "{err}");
     let marker = std::fs::read_to_string(s.hold_marker()).expect("hold marker written");
     assert!(marker.contains("pr: 18"), "{marker}");
-    assert!(marker.contains("base"), "{marker}");
+    assert!(marker.contains("recorded base:"), "{marker}");
+    assert!(marker.contains("base: MISMATCH"), "{marker}");
     assert!(s.origin_has("feature"), "the remote branch is kept");
     assert!(
         s.git_in_wt(&["rev-parse", "HEAD"]).len() == 40,
@@ -883,11 +910,14 @@ fn a_landing_on_a_different_base_exits_3_with_a_hold_marker(repo: TestRepo) {
 }
 
 #[rstest]
-#[case::tree("tree-mismatch")]
-#[case::message("message-mismatch")]
+#[case::tree("tree-mismatch", "different tree")]
+#[case::message("message-mismatch", "different message")]
+#[case::author("author-mismatch", "different author")]
+#[case::date("date-mismatch", "different author date")]
 fn a_landing_with_different_content_exits_3_and_reports_both_results(
     repo: TestRepo,
     #[case] mode: &str,
+    #[case] why: &str,
 ) {
     let s = landing_scenario(repo, true, &gated());
 
@@ -895,11 +925,12 @@ fn a_landing_with_different_content_exits_3_and_reports_both_results(
 
     assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("base"), "the base result is reported: {err}");
     assert!(
-        err.contains("content"),
-        "the content result is reported: {err}"
+        err.contains("base: ok"),
+        "the base result is reported: {err}"
     );
+    assert!(err.contains("content: MISMATCH"), "{err}");
+    assert!(err.contains(why), "wanted {why:?} in: {err}");
     assert!(s.hold_marker().exists(), "hold marker written");
     assert!(s.origin_has("feature"), "the remote branch is kept");
 }
@@ -908,7 +939,16 @@ fn a_landing_with_different_content_exits_3_and_reports_both_results(
 fn a_cleanup_failure_after_a_verified_landing_exits_4(repo: TestRepo) {
     let s = landing_scenario(repo, true, &gated());
 
-    let out = s.land(Land::default().env("LAND_DELETE_FAILS", "1"));
+    let origin = s.repo.remote_path().unwrap().to_path_buf();
+    s.repo.run_git(&[
+        "--git-dir",
+        origin.to_str().unwrap(),
+        "config",
+        "receive.denyDeletes",
+        "true",
+    ]);
+
+    let out = s.land(Land::default());
 
     assert_eq!(out.status.code(), Some(4), "stderr: {}", stderr(&out));
     assert!(
@@ -920,5 +960,191 @@ fn a_cleanup_failure_after_a_verified_landing_exits_4(repo: TestRepo) {
     assert_eq!(
         s.git(&["log", "--format=%s", "-1", "origin/main"]),
         "commit B"
+    );
+}
+
+#[rstest]
+fn a_failure_after_the_landing_exits_4_not_1(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+    let wt = s.wt.to_str().unwrap().to_string();
+
+    // The landing succeeds; then the worktree is dirtied, so removing it fails.
+    let out = s.land(Land::default().args(&["--remove"]).env("LAND_DIRTY", &wt));
+
+    assert_eq!(out.status.code(), Some(4), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("landed and verified"), "{err}");
+    assert!(err.contains("later step failed"), "{err}");
+    assert_eq!(
+        s.git(&["log", "--format=%s", "-1", "origin/main"]),
+        "commit B",
+        "the commits are on the target"
+    );
+}
+
+#[rstest]
+fn a_failure_after_the_landing_still_prints_one_json_document(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+    let wt = s.wt.to_str().unwrap().to_string();
+
+    let out = s.land(
+        Land::default()
+            .args(&["--remove", "--format", "json"])
+            .env("LAND_DIRTY", &wt),
+    );
+
+    assert_eq!(out.status.code(), Some(4), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(doc["landing"], "rebase");
+    assert_eq!(doc["pr"], 18);
+    assert!(doc["error"].as_str().unwrap().contains("later step failed"));
+}
+
+#[rstest]
+#[case::three("3")]
+#[case::four("4")]
+#[case::five("5")]
+fn a_gate_failing_with_a_reserved_code_exits_1(repo: TestRepo, #[case] code: &str) {
+    let s = landing_scenario(repo, true, &gated_config(&format!("exit {code}")));
+
+    let out = s.land(Land::default());
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(s.put_call().is_none());
+    assert!(!s.origin_has("feature"));
+}
+
+// ---- A gate that changes the worktree ----
+
+#[rstest]
+fn a_gate_that_writes_a_file_refuses_before_the_push(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated_config("echo built > gate-output.txt"));
+
+    let out = s.land(Land::default());
+
+    s.assert_nothing_happened(&out, "gate left uncommitted changes");
+}
+
+// ---- The pending marker ----
+
+#[rstest]
+fn the_marker_is_pending_at_the_put_and_gone_after_a_verified_landing(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+
+    let out = s.land(Land::default().env("LAND_MARKER", s.hold_marker().to_str().unwrap()));
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let seen = std::fs::read_to_string(s.repo.home_path().join("landing-work/marker-seen"))
+        .expect("a marker existed when the PUT ran");
+    assert!(seen.contains("PENDING"), "{seen}");
+    assert!(!s.hold_marker().exists(), "removed once verified");
+}
+
+#[rstest]
+fn a_marker_created_during_the_gates_stops_the_landing_before_the_put(repo: TestRepo) {
+    let s = landing_scenario(
+        repo,
+        true,
+        &gated_config(
+            "echo HOLD > \\\"$(git rev-parse --path-format=absolute --git-common-dir)/wt-rebase-landing-hold\\\"",
+        ),
+    );
+
+    let out = s.land(Land::default());
+
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("hold marker"), "{}", stderr(&out));
+    assert!(s.put_call().is_none(), "no PUT: {:?}", s.calls());
+    assert!(s.closed_pr(), "the attempt is abandoned");
+    assert!(
+        std::fs::read_to_string(s.hold_marker())
+            .unwrap()
+            .contains("HOLD"),
+        "the other marker is left alone"
+    );
+}
+
+#[rstest]
+fn a_marked_pr_found_when_the_squash_path_opens_it_is_refused(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+
+    // The branch is not on origin, so the early check is skipped; the PR the
+    // landing path looks up carries the marker.
+    let out = s.land(Land {
+        pr_list: "Auto-opened.\n\nwt-landing: rebase\n",
+        args: vec![],
+        ..Land::default()
+    });
+
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(s.put_call().is_none(), "{:?}", s.calls());
+}
+
+#[rstest]
+fn the_marker_must_be_a_whole_line(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+    s.repo
+        .run_git_in(&s.wt, &["push", "-u", "origin", "feature"]);
+
+    let out = s.land(Land {
+        pr_list: "Mentions wt-landing: rebase in passing\n",
+        args: vec![],
+        ..Land::default()
+    });
+
+    assert!(
+        !stderr(&out).contains("collapse its commits"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+// ---- Identity is compared exactly ----
+
+/// Commit `message` with a non-UTC author date and a distinct author.
+fn commit_with_identity(s: &Scenario, file: &str, message: &str) {
+    std::fs::write(s.wt.join(file), file).unwrap();
+    s.repo.run_git_in(&s.wt, &["add", file]);
+    let status = std::process::Command::new("git")
+        .current_dir(&s.wt)
+        .args(["commit", "-q", "--cleanup=verbatim", "-m", message])
+        .env("GIT_AUTHOR_NAME", "Zoë Ünïcode")
+        .env("GIT_AUTHOR_EMAIL", "zoe@example.com")
+        .env("GIT_AUTHOR_DATE", "2020-01-02T03:04:05+0530")
+        .env("GIT_COMMITTER_NAME", "Committer")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[rstest]
+fn exact_message_author_and_date_survive_and_verify(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+    commit_with_identity(
+        &s,
+        "u.txt",
+        "ünïcode ✓ subject\n\nbody line\n\nSigned-off-by: A <a@example.com>\nCo-authored-by: B <b@example.com>\n\n\n",
+    );
+
+    let out = s.land(Land::default().args(&["--expect-commits", "3"]));
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let landed = s.git(&["log", "-1", "--format=%an|%ad", "--date=raw", "origin/main"]);
+    assert_eq!(landed, "Zoë Ünïcode|1577914445 +0530");
+}
+
+#[rstest]
+fn a_message_that_differs_only_in_trailing_blank_lines_is_a_mismatch(repo: TestRepo) {
+    let s = landing_scenario(repo, true, &gated());
+    commit_with_identity(&s, "t.txt", "subject\n\n\n");
+
+    let out = s.land(Land::default().env("LAND_MODE", "message-mismatch"));
+
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("different message"),
+        "{}",
+        stderr(&out)
     );
 }

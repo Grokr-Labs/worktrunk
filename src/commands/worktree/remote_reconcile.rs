@@ -512,12 +512,16 @@ fn finalize_rebase(
     let gated = req.gated.ok_or_else(|| {
         anyhow!("a rebase landing needs gated hooks; nothing was pushed or merged")
     })?;
-    if let Some(n) = find_open_pr(repo, req.branch)? {
-        return Err(anyhow!(
+    // The branch is on origin now: any failure before a PR exists to land leaves
+    // it there, so each one goes through `abandon_unopened`.
+    let unopened =
+        |e: anyhow::Error| rebase_landing::abandon_unopened(repo, req.branch, req.head, e);
+    if let Some(n) = find_open_pr(repo, req.branch).map_err(unopened)? {
+        return Err(unopened(anyhow!(
             "PR #{n} is already open for '{}'; a rebase landing opens its own PR. Close it and \
 re-run `wt merge`.",
             req.branch
-        ));
+        )));
     }
     let pr_number = open_pr(
         repo,
@@ -526,7 +530,8 @@ re-run `wt merge`.",
         false,
         None,
         Some(rebase.commits),
-    )?;
+    )
+    .map_err(unopened)?;
     let report = rebase_landing::land(
         repo,
         &RebaseRequest {

@@ -58,6 +58,8 @@ Usage: [1m[36mwt merge[0m [36m[OPTIONS][0m [36m[TARGET][0m
           Land each commit on the target one-for-one[0m
           
           Uses GitHub's rebase merge instead of a squash. Requires [1m[merge] rebase-landing = true[0m in the target branch's [1m.config/wt.toml[0m, a branch not yet on origin, and a clean tree; refuses without gated hooks. Every commit must be a non-empty, non-merge commit.[0m
+          
+          Exit codes: 3 when the PR landed but the landed commits did not verify (a hold marker is written under the git directory and blocks further landings until removed); 4 when it landed and verified but a later step failed; 5 when wt could not tell whether it landed. A failing gate or hook exits 1, never 3, 4 or 5.[0m
 
       [1m[36m--expect-commits[0m[36m [0m[36m<N>[0m
           Refuse unless the branch holds exactly N commits ahead of the target[0m
@@ -97,7 +99,7 @@ Usage: [1m[36mwt merge[0m [36m[OPTIONS][0m [36m[TARGET][0m
       [1m[36m--format[0m[36m [0m[36m<FORMAT>[0m
           Output format[0m
           
-          JSON prints structured result to stdout after merge completes.[0m
+          JSON prints structured result to stdout after merge completes: one document. With [1m--rebase-landing[0m it adds [1mlanding[0m, [1mpr[0m, [1mbase[0m, [1mtip[0m and [1mlanded[0m (gated commit to landed commit). When the run exits 3, 4 or 5 the document is still printed, with [1mverified[0m or [1merror[0m set.[0m
 
           Possible values:
           - [1m[36mtext[0m: Human-readable text output

@@ -100,6 +100,17 @@ fn collect_merge_commands(
 }
 
 pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
+    let rebase_landing = opts.rebase_landing;
+    let result = merge_branch(opts);
+    if rebase_landing {
+        // Exit codes 3, 4 and 5 belong to landing outcomes: a gate or hook that
+        // fails with one of them exits 1 instead.
+        return result.map_err(rebase_landing::reserve_landing_codes);
+    }
+    result
+}
+
+fn merge_branch(opts: MergeOptions<'_>) -> anyhow::Result<()> {
     let json_mode = opts.format == crate::cli::SwitchFormat::Json;
     let MergeOptions {
         target,
@@ -224,6 +235,12 @@ pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
 
     // Handle uncommitted changes (skip if --no-commit) - track whether commit occurred
     let committed = if commit && current_wt.is_dirty()? {
+        if rebase_landing {
+            // Only a commit is gated and landed: wt never commits for this path.
+            return Err(rebase_landing::refuse_dirty(
+                "the worktree has uncommitted changes, and wt would commit them with no review",
+            ));
+        }
         if squash_enabled {
             false // Squash path handles staging and committing
         } else {
@@ -364,16 +381,15 @@ ruleset requiring it will refuse the merge"
         if !publish {
             break None;
         }
-        let target_current = origin_target_is_current(repo, &target_branch)?;
         if rebase_landing {
             // The queue may have advanced the target while the gates ran: refuse
-            // instead of bringing it in, so what lands is what was gated.
-            if !target_current {
-                return Err(rebase_landing::stale_branch(&target_branch));
-            }
+            // instead of bringing it in, so what lands is what was gated. The
+            // target is resolved once; every check below uses that sha.
+            let base = rebase_landing::fetch_target_sha(repo, &target_branch)?;
             let (gated_head, request) = rebase_landing_request(
                 repo,
                 &target_branch,
+                &base,
                 expect_commits,
                 gated.as_ref(),
                 json_mode,
@@ -392,6 +408,7 @@ ruleset requiring it will refuse the merge"
             landing_report = report;
             break Some(outcome);
         }
+        let target_current = origin_target_is_current(repo, &target_branch)?;
         if target_current {
             // The message becomes the PR title/body and the provider's squash
             // commit message. It is generated here, once, because only now is
@@ -456,146 +473,175 @@ origin/{target_branch} settles."
         remote_merged = true;
     }
 
-    // Merge to target branch — skipped when the provider already merged it above.
-    if !remote_merged {
-        let operations = Some(MergeOperations {
-            committed,
-            squashed,
-            rebased,
-        });
-        if !ff {
-            // Create a merge commit on the target branch via commit-tree + update-ref
-            handle_no_ff_merge(Some(&target_branch), operations, &current_branch)?;
-        } else {
-            // Fast-forward push to target branch
-            handle_push(Some(&target_branch), "Merged to", operations)?;
+    // Everything after a rebase landing runs inside `finish`: the commits are on
+    // the target by then, so any error maps to exit code 4 with the landing's
+    // report still printed in `--format json`.
+    let finish = || -> anyhow::Result<()> {
+        // Merge to target branch — skipped when the provider already merged it above.
+        if !remote_merged {
+            let operations = Some(MergeOperations {
+                committed,
+                squashed,
+                rebased,
+            });
+            if !ff {
+                // Create a merge commit on the target branch via commit-tree + update-ref
+                handle_no_ff_merge(Some(&target_branch), operations, &current_branch)?;
+            } else {
+                // Fast-forward push to target branch
+                handle_push(Some(&target_branch), "Merged to", operations)?;
+            }
         }
-    }
 
-    // Destination: prefer the target branch's worktree; fall back to home path.
-    let destination_path = match target_worktree_path {
-        Some(path) => path,
-        None => repo.home_path()?,
-    };
-
-    // Capture feature worktree identity BEFORE removal for post-merge template vars.
-    // After removal the feature worktree is gone, but post-merge hooks need to
-    // reference it as the Active identity (branch, worktree_path, commit).
-    let feature_path_str = worktrunk::path::to_posix_path(&env.worktree_path.to_string_lossy());
-    let feature_name = env
-        .worktree_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let feature_commit = repo
-        .current_worktree()
-        .run_command(&["rev-parse", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string());
-    let feature_short_commit = feature_commit
-        .as_ref()
-        .filter(|c| c.len() >= 7)
-        .map(|c| c[..7].to_string());
-
-    // Finish worktree unless removal is disabled or blocked.
-    // Guards are shared with `wt remove`: is_primary_worktree (Phase 2) and
-    // check_not_default_branch (Phase 3) are the same helpers both paths use.
-    let removed = if !remove {
-        eprintln!("{}", info_message("Worktree preserved (--no-remove)"));
-        false
-    } else if on_target {
-        eprintln!(
-            "{}",
-            info_message("Worktree preserved (already on target branch)")
-        );
-        false
-    } else if is_primary_worktree(repo)? {
-        eprintln!("{}", info_message("Worktree preserved (primary worktree)"));
-        false
-    } else {
-        // Phase 3: reject removing default branch (merge always uses SafeDelete).
-        check_not_default_branch(repo, &current_branch, &BranchDeletionMode::SafeDelete)?;
-
-        let current_wt = repo.current_worktree();
-        current_wt.ensure_clean("remove worktree after merge", Some(&current_branch), false)?;
-
-        let worktree_root = current_wt.root()?;
-        let (integration_reason, _) = compute_integration_reason(
-            repo,
-            Some(&current_branch),
-            Some(&target_branch),
-            BranchDeletionMode::SafeDelete,
-        );
-        let expected_path = path_mismatch(repo, &current_branch, &worktree_root, config);
-
-        let remove_result = RemoveResult::RemovedWorktree {
-            main_path: destination_path.clone(),
-            worktree_path: worktree_root,
-            changed_directory: true,
-            branch_name: Some(current_branch.to_string()),
-            deletion_mode: BranchDeletionMode::SafeDelete,
-            target_branch: Some(target_branch.to_string()),
-            integration_reason,
-            force_worktree: false,
-            expected_path,
-            removed_commit: feature_commit.clone(),
-        };
-        crate::output::handle_remove_output(&remove_result, false, verify, false, false)?;
-        true
-    };
-
-    if verify {
-        // Post-merge hooks run in the destination worktree (target), but bare vars
-        // point to the Active (feature branch) per the template variable model.
-        // The destination worktree is the execution context (cwd).
-        let ctx = CommandContext::new(repo, config, Some(&current_branch), &destination_path, yes);
-        let display_path = if removed {
-            crate::output::post_hook_display_path(&destination_path)
-        } else {
-            crate::output::pre_hook_display_path(&destination_path)
+        // Destination: prefer the target branch's worktree; fall back to home path.
+        let destination_path = match target_worktree_path {
+            Some(path) => path,
+            None => repo.home_path()?,
         };
 
-        // Override bare vars to Active (feature branch identity)
-        let mut extra: Vec<(&str, &str)> = vec![("target", target_branch.as_str())];
-        if let Some(ref p) = target_wt_path_str {
-            extra.push(("target_worktree_path", p));
-        }
-        // Active = feature: override worktree_path and friends
-        extra.push(("worktree_path", &feature_path_str));
-        extra.push(("worktree", &feature_path_str)); // deprecated alias
-        extra.push(("worktree_name", &feature_name));
-        if let Some(ref c) = feature_commit {
-            extra.push(("commit", c));
-        }
-        if let Some(ref sc) = feature_short_commit {
-            extra.push(("short_commit", sc));
+        // Capture feature worktree identity BEFORE removal for post-merge template vars.
+        // After removal the feature worktree is gone, but post-merge hooks need to
+        // reference it as the Active identity (branch, worktree_path, commit).
+        let feature_path_str = worktrunk::path::to_posix_path(&env.worktree_path.to_string_lossy());
+        let feature_name = env
+            .worktree_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let feature_commit = repo
+            .current_worktree()
+            .run_command(&["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string());
+        let feature_short_commit = feature_commit
+            .as_ref()
+            .filter(|c| c.len() >= 7)
+            .map(|c| c[..7].to_string());
+
+        // Finish worktree unless removal is disabled or blocked.
+        // Guards are shared with `wt remove`: is_primary_worktree (Phase 2) and
+        // check_not_default_branch (Phase 3) are the same helpers both paths use.
+        let removed = if !remove {
+            eprintln!("{}", info_message("Worktree preserved (--no-remove)"));
+            false
+        } else if on_target {
+            eprintln!(
+                "{}",
+                info_message("Worktree preserved (already on target branch)")
+            );
+            false
+        } else if is_primary_worktree(repo)? {
+            eprintln!("{}", info_message("Worktree preserved (primary worktree)"));
+            false
+        } else {
+            // Phase 3: reject removing default branch (merge always uses SafeDelete).
+            check_not_default_branch(repo, &current_branch, &BranchDeletionMode::SafeDelete)?;
+
+            let current_wt = repo.current_worktree();
+            current_wt.ensure_clean("remove worktree after merge", Some(&current_branch), false)?;
+
+            let worktree_root = current_wt.root()?;
+            let (integration_reason, _) = compute_integration_reason(
+                repo,
+                Some(&current_branch),
+                Some(&target_branch),
+                BranchDeletionMode::SafeDelete,
+            );
+            let expected_path = path_mismatch(repo, &current_branch, &worktree_root, config);
+
+            let remove_result = RemoveResult::RemovedWorktree {
+                main_path: destination_path.clone(),
+                worktree_path: worktree_root,
+                changed_directory: true,
+                branch_name: Some(current_branch.to_string()),
+                deletion_mode: BranchDeletionMode::SafeDelete,
+                target_branch: Some(target_branch.to_string()),
+                integration_reason,
+                force_worktree: false,
+                expected_path,
+                removed_commit: feature_commit.clone(),
+            };
+            crate::output::handle_remove_output(&remove_result, false, verify, false, false)?;
+            true
+        };
+
+        if verify {
+            // Post-merge hooks run in the destination worktree (target), but bare vars
+            // point to the Active (feature branch) per the template variable model.
+            // The destination worktree is the execution context (cwd).
+            let ctx =
+                CommandContext::new(repo, config, Some(&current_branch), &destination_path, yes);
+            let display_path = if removed {
+                crate::output::post_hook_display_path(&destination_path)
+            } else {
+                crate::output::pre_hook_display_path(&destination_path)
+            };
+
+            // Override bare vars to Active (feature branch identity)
+            let mut extra: Vec<(&str, &str)> = vec![("target", target_branch.as_str())];
+            if let Some(ref p) = target_wt_path_str {
+                extra.push(("target_worktree_path", p));
+            }
+            // Active = feature: override worktree_path and friends
+            extra.push(("worktree_path", &feature_path_str));
+            extra.push(("worktree", &feature_path_str)); // deprecated alias
+            extra.push(("worktree_name", &feature_name));
+            if let Some(ref c) = feature_commit {
+                extra.push(("commit", c));
+            }
+            if let Some(ref sc) = feature_short_commit {
+                extra.push(("short_commit", sc));
+            }
+
+            for steps in prepare_background_hooks(&ctx, HookType::PostMerge, &extra, display_path)?
+            {
+                spawn_hook_pipeline(&ctx, steps)?;
+            }
         }
 
-        for steps in prepare_background_hooks(&ctx, HookType::PostMerge, &extra, display_path)? {
-            spawn_hook_pipeline(&ctx, steps)?;
+        if json_mode {
+            let mut output = match &landing_report {
+                Some(report) => merge_json(&current_branch, &target_branch, report),
+                None => serde_json::json!({ "branch": current_branch, "target": target_branch }),
+            };
+            output["committed"] = serde_json::json!(committed);
+            output["squashed"] = serde_json::json!(squashed);
+            output["rebased"] = serde_json::json!(rebased);
+            output["removed"] = serde_json::json!(removed);
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
+
+        Ok(())
+    };
+    match finish() {
+        Err(e) if landing_report.is_some() => {
+            let report = landing_report.as_ref();
+            let e = rebase_landing::after_landing(e, report.map_or(0, |r| r.pr), &target_branch);
+            if json_mode && let Some(report) = report {
+                let mut doc = merge_json(&current_branch, &target_branch, report);
+                doc["error"] = serde_json::json!(format!("{e:#}"));
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            }
+            Err(e)
+        }
+        other => other,
     }
+}
 
-    if json_mode {
-        let output = serde_json::json!({
-            "branch": current_branch,
-            "target": target_branch,
-            "committed": committed,
-            "squashed": squashed,
-            "rebased": rebased,
-            "removed": removed,
-        });
-        let mut output = output;
-        if let Some(report) = &landing_report {
-            output["landing"] = serde_json::json!(report.landing);
-            output["pr"] = serde_json::json!(report.pr);
-            output["landed"] = serde_json::json!(report.landed);
-        }
-        println!("{}", serde_json::to_string_pretty(&output)?);
-    }
-
-    Ok(())
+/// The JSON document of a rebase landing: the landing's report next to what the
+/// merge did. Printed once, at the end of a run or when a step after the landing
+/// fails.
+fn merge_json(branch: &str, target: &str, report: &LandingReport) -> serde_json::Value {
+    serde_json::json!({
+        "branch": branch,
+        "target": target,
+        "landing": report.landing,
+        "pr": report.pr,
+        "base": report.base,
+        "tip": report.tip,
+        "landed": report.landed,
+    })
 }
 
 /// The gated head with its base, and the landing request, for a rebase landing.
@@ -606,6 +652,7 @@ origin/{target_branch} settles."
 fn rebase_landing_request(
     repo: &Repository,
     target_branch: &str,
+    base: &str,
     expect_commits: Option<u32>,
     gated: Option<&GatedHead>,
     emit_json: bool,
@@ -614,22 +661,25 @@ fn rebase_landing_request(
     if gated.gates == 0 {
         return Err(rebase_landing::refuse_no_gates());
     }
-    let commits = rebase_landing::check_shape(repo, target_branch)?;
+    // A gate may have written files; only the commit is landed, so the gated
+    // head and the working copy must be the same thing.
+    if repo.current_worktree().is_dirty()? {
+        return Err(rebase_landing::refuse_dirty(
+            "a pre-merge gate left uncommitted changes in the worktree, so what was gated is not \
+what would land; make the gates leave the worktree clean",
+        ));
+    }
+    if !repo.run_command_check(&["merge-base", "--is-ancestor", base, "HEAD"])? {
+        return Err(rebase_landing::stale_branch(target_branch));
+    }
+    let commits = rebase_landing::check_shape(repo, base, target_branch)?;
     if let Some(expected) = expect_commits
         && expected != commits
     {
         return Err(rebase_landing::refuse_count(expected, commits));
     }
-    let base = repo
-        .run_command(&[
-            "rev-parse",
-            "--verify",
-            &format!("refs/remotes/origin/{target_branch}"),
-        ])?
-        .trim()
-        .to_string();
     Ok((
-        gated.clone().with_base(base),
+        gated.clone().with_base(base.to_string()),
         rebase_landing::RebaseLanding { commits, emit_json },
     ))
 }

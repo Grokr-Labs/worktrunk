@@ -469,6 +469,12 @@ pub(crate) struct MergeArgs {
     /// `[merge] rebase-landing = true` in the target branch's `.config/wt.toml`,
     /// a branch not yet on origin, and a clean tree; refuses without gated
     /// hooks. Every commit must be a non-empty, non-merge commit.
+    ///
+    /// Exit codes: 3 when the PR landed but the landed commits did not verify
+    /// (a hold marker is written under the git directory and blocks further
+    /// landings until removed); 4 when it landed and verified but a later step
+    /// failed; 5 when wt could not tell whether it landed. A failing gate or
+    /// hook exits 1, never 3, 4 or 5.
     #[arg(long = "rebase-landing")]
     pub(crate) rebase_landing: bool,
 
@@ -533,7 +539,10 @@ pub(crate) struct MergeArgs {
 
     /// Output format
     ///
-    /// JSON prints structured result to stdout after merge completes.
+    /// JSON prints structured result to stdout after merge completes: one
+    /// document. With `--rebase-landing` it adds `landing`, `pr`, `base`, `tip`
+    /// and `landed` (gated commit to landed commit). When the run exits 3, 4 or
+    /// 5 the document is still printed, with `verified` or `error` set.
     #[arg(long, default_value = "text", help_heading = "Automation")]
     pub(crate) format: SwitchFormat,
 }
